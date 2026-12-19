@@ -1,0 +1,30 @@
+[project]
+name = "smol-agents"
+version = "0.1.0"
+requires-python = "==3.12.*"
+dependencies = [
+    "requests>=2.32.3",
+    "mcp>=1.30.0,<2.0",
+    "smolagents[gradio,mcp,openai,toolkit,transformers]",
+    "torch",
+    "torchvision",
+    "triton; platform_system != 'Windows'",
+    "triton-windows; platform_system == 'Windows'",
+    "pocket-tts",
+    "matplotlib",
+    "pillow",
+    "diffsynth[quant]",
+    "scipy",
+    "soundfile"
+]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu132" }
+torchvision = { index = "pytorch-cu132" }
+diffsynth = { git = "https://github.com/modelscope/DiffSynth-Studio.git"}
+smolagents = { git = "https://github.com/huggingface/smolagents.git" }
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true

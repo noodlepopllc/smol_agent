@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.pyc
+models/
+loras/
+_mux_tmp/
+ignite_build/
+talk_build/
+*.log
+*.mp4
+*.wav
+*.jpg
+*.png
+

@@ -1,0 +1,43 @@
+{
+  "name": "diffsynth-media-generator",
+  "version": "1.0.0",
+  "description": "Unified image/video generation using DiffSynth Z-Image and Wan2.1 T2V pipelines.",
+  "entry_point": "server.py",
+  "commands": {
+    "generate_media": {
+      "description": "Generate an image or video using DiffSynth pipelines.",
+      "params": {
+        "type": "object",
+        "properties": {
+          "prompt": {
+            "type": "string",
+            "description": "Text prompt for generation."
+          },
+          "media_type": {
+            "type": "string",
+            "enum": ["image", "video"],
+            "description": "Choose between image or video generation."
+          },
+          "output": {
+            "type": "string",
+            "description": "Output filename without extension."
+          }
+        },
+        "required": ["prompt", "media_type", "output"]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "description": "Returned media type."
+          },
+          "path": {
+            "type": "string",
+            "description": "Path to the generated file."
+          }
+        }
+      }
+    }
+  }
+}
