@@ -11,6 +11,7 @@
 - Keep each slide's narration between 28 and 36 words (~13-14 seconds spoken) so it fits cleanly inside the 15-second window.
 - Pass base filenames without file extensions to media and audio tools (e.g., `slide_01`, not `slide_01.wav`).
 - Balance visual types across the deck: use animated charts for data, static images with Ken Burns motion for concepts/metaphors, and short B-roll only where motion adds clear value.
+- **Image Prompt Rule (No Baked-In Text):** When calling `generate_media` (or delegating image creation), NEVER include titles, words, labels, or resolution strings (like `1920x1080`) in the visual prompt. Always end every image prompt with `"no text, no words, no letters, no watermark"`, and add titles via FFmpeg lower-third banners instead.
 
 # Execution Workflow (Follow Strictly in Order)
 

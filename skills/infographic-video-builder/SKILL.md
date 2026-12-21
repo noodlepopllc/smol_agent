@@ -1,11 +1,14 @@
 ---
 name: infographic-video-builder
-description: Render an animated Matplotlib infographic MP4 (832x480, 16 fps) for a given dataset and duration.
+description: Render an animated 1280x720, 16 fps Matplotlib chart or bullet/stat card MP4 for a given duration.
 ---
 
 # Rules
-1. **Timing:** `total_frames = math.ceil(duration_sec * 16)` (`fps=16`). Ease animation over first 85% of frames; hold final 15%.
-2. **Canvas & Typography (`832x480`):** Call `matplotlib.use("Agg")` BEFORE importing `matplotlib.pyplot`. Use `figsize=(8.32, 4.80), dpi=100` (exact `832x480`). Keep font sizes compact for 480p: `fig.suptitle(..., fontsize=15, fontweight="bold")`, `ax.set_title(..., loc="left", fontsize=11)`, axis ticks `fontsize=9`, direct data labels `fontsize=9`. Use `fig.subplots_adjust(left=0.12, right=0.94, top=0.78, bottom=0.14)` so titles and labels never clip.
-3. **Style:** Pick chart type to fit data (line/area for time series, horizontal bars for rankings, scatter for correlation). Use `#0F172A` figure and axes background, `#F8FAFC` headline, `#94A3B8` subtitle, `#38BDF8`/`#F59E0B` accents, direct data labels, hidden top/right spines. Never call `plt.show()`, always `plt.close(fig)`.
-4. **Export:** Save directly with `matplotlib.animation.FFMpegWriter(fps=16, codec="libx264", extra_args=["-pix_fmt", "yuv420p"])` via `anim.save(output_path, writer=writer)` and pass `output_path` to `final_answer()`.
-5. **Return:** Call `final_answer(output_path)` as a function call at the very end. NEVER assign `final_answer = ...` or name any variable `final_answer`.
+
+1. **Timing:** `total_frames = math.ceil(duration_sec * 16)` (`fps=16`, `240` frames for `15.0s`). Animate elements over the first 75% of frames and hold the completed slide static for the final 25%.
+2. **Canvas & Dark Theme (Mandatory):** Call `matplotlib.use("Agg")` BEFORE importing `matplotlib.pyplot`. Always use `figsize=(12.8, 7.2), dpi=100` (`1280x720`). Explicitly set BOTH `fig.patch.set_facecolor("#0B1020")` and `ax.set_facecolor("#0B1020")` so no slide ever renders with a white background.
+3. **Mode A — Data Charts:** Pick chart type to fit data (line/area for time series, horizontal bars for rankings, timeline for milestones). Style with `#F2F5FA` headline, `#8FA0C4` subtitle, `#38BDF8` / `#FF6B6B` / `#FFD166` accents, direct data labels, hidden top/right spines, and `fig.subplots_adjust(left=0.10, right=0.93, top=0.80, bottom=0.14)`.
+4. **Bar Chart Visibility Check:** When animating vertical or horizontal bars, set `ax.set_ylim(...)` / `ax.set_xlim(...)` BEFORE `FuncAnimation`, update bars via `bar.set_height(val)` or `bar.set_width(val)` inside `update(frame)`, and ensure `frame == total_frames - 1` sets every bar to 100% of its target value.
+5. **Mode B — Bullet & Stat Cards (Non-Chart Slides):** Hide axes (`ax.axis("off")`, `ax.set_xlim(0, 1)`, `ax.set_ylim(0, 1)`). Wrap every bullet string with `textwrap.fill(text, width=64)` so text NEVER overflows the right edge. Render a bold headline at `(0.06, 0.88)` (`fontsize=26`), subtitle at `(0.06, 0.79)` (`fontsize=16`), and up to 4 staggered bullets starting at `y=0.65` spaced by `0.14` (`fontsize=17`).
+6. **Sandbox Rule (No `open()`):** Built-in `open()` and `pathlib.Path.open()` are disabled in this execution environment. NEVER call `open()` to read JSON/CSV files or write logs—use ONLY the data passed in your prompt and export solely via `anim.save(output_path, writer=writer)`.
+7. **Export & Return:** Save with `matplotlib.animation.FFMpegWriter(fps=16, codec="libx264", extra_args=["-pix_fmt", "yuv420p"])` via `anim.save(output_path, writer=writer)` and `plt.close(fig)`. Call `final_answer(output_path)` as a function—NEVER assign `final_answer = ...`.
