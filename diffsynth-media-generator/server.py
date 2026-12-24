@@ -10,8 +10,9 @@ from mcp.server.fastmcp import FastMCP, Context
 SERVER_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SERVER_DIR.parent
 UTILS_DIR = REPO_ROOT / "utils"  # located from this file, never from cwd
-# Generated files belong to the run, which is the cwd the orchestrator starts us in.
-ARTIFACT_ROOT = Path.cwd().resolve()
+# Where generated files belong. The orchestrator points this at its run directory; a manual
+# invocation without the variable just writes next to wherever it was started.
+ARTIFACT_ROOT = Path(os.environ.get("SMOL_ARTIFACT_ROOT") or Path.cwd()).resolve()
 LOG_FILE = SERVER_DIR / "diffsynth_worker.log"
 
 IMAGE_SCRIPT = UTILS_DIR / "sensenova.py"
@@ -65,7 +66,7 @@ async def _run_worker_async(
 
         proc = await asyncio.create_subprocess_exec(
             *cmd,
-            cwd=str(ARTIFACT_ROOT),
+            cwd=str(REPO_ROOT),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=log_f,
             stderr=asyncio.subprocess.STDOUT,
@@ -142,10 +143,10 @@ async def generate_media(
     prompt) to get a transparent one.
     """
     clean_output = str(Path(output).with_suffix(""))
-    if clean_output.startswith(("./", "../")) or os.path.isabs(clean_output):
-        out_base = str(Path(clean_output).resolve())
-    else:
-        out_base = str((ARTIFACT_ROOT / clean_output).resolve())
+    p = Path(clean_output)
+    if not p.is_absolute() and p.parts[:1] == (ARTIFACT_ROOT.name,):
+        p = Path(*p.parts[1:])  # already artifact-relative; don't double the prefix
+    out_base = str((p if p.is_absolute() else ARTIFACT_ROOT / p).resolve())
     Path(out_base).parent.mkdir(parents=True, exist_ok=True)
 
     extra_args: list[str] = []

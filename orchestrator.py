@@ -17,6 +17,7 @@ from skills import SkillLibrary, build_agent
 import io
 import json
 import re
+import shutil
 import subprocess
 from math import gcd
 from pathlib import Path
@@ -29,14 +30,13 @@ WORKSPACE = Path(__file__).resolve().parent if "__file__" in globals() else Path
 
 # Every file the pipeline generates -- slide MP4s and WAVs, generated art, ffmpeg scratch,
 # the deck manifest and the final lightning_talk.mp4 -- lives in ONE directory so wiping a
-# run means deleting one folder. The MCP image server reads the same variable (passed via
-# env) so both halves of the pipeline write in step.
+# run means deleting one folder. The MCP image server gets the same path via the environment
+# so both halves of the pipeline write in step.
 ARTIFACT_DIR = os.environ.get("SMOL_ARTIFACT_DIR", "run")
 ARTIFACT_ROOT = (WORKSPACE / ARTIFACT_DIR).resolve()
 ARTIFACT_ROOT.mkdir(parents=True, exist_ok=True)
-# Run the whole process from inside it: chart_artist's `anim.save("slide_01.mp4")` and any
-# relative path a recipe builds then land here instead of scattering over the repo root.
-os.chdir(ARTIFACT_ROOT)
+# The working directory stays the project root on purpose: only OUTPUT paths are redirected,
+# by resolving them through _resolve_art and by rewriting ffmpeg's file arguments.
 
 
 def _resolve_ws(rel_path: str) -> Path:
@@ -68,6 +68,26 @@ def _read_art(rel_path: str) -> Path:
     except ValueError:
         return _resolve_ws(str(rel_path))
     return target if target.exists() else _resolve_ws(str(rel_path))
+
+
+def _is_path_arg(arg: str) -> bool:
+    """A bare ffmpeg file argument (not a flag, filter graph, or lavfi descriptor)."""
+    return bool(arg) and ("/" in arg or "\\" in arg) and not arg.startswith(("[", "-")) and "=" not in arg
+
+
+def _artifact_arg(arg: str) -> str:
+    """Turn an ffmpeg file argument into an absolute path. Existing files are found
+    wherever they live; anything yet to be written is created under the artifact dir.
+    Needed because the process cwd stays at the project root."""
+    given = Path(arg)
+    if given.is_absolute():
+        return str(given.resolve())
+    existing = _read_art(arg)
+    if existing.exists():
+        return str(existing)
+    out = _resolve_art(arg)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    return str(out)
 
 @tool
 def get_audio_duration(wav_path: str) -> float:
@@ -187,9 +207,10 @@ def write_workspace_file(rel_path: str, content: str) -> str:
 
 @tool
 def run_ffmpeg(args_json: str) -> str:
-    """Execute ffmpeg; relative paths resolve inside the artifact directory, so writing
-    'slide_01.mp4' creates '<artifact_dir>/slide_01.mp4' and reading 'assets/icon.png'
-    finds '<artifact_dir>/assets/icon.png'.
+    """Execute ffmpeg from the project root. File arguments are routed into the artifact
+    directory, so writing 'slide_01.mp4' creates '<artifact_dir>/slide_01.mp4' and reading
+    'assets/icon.png' finds the generated icon there; paths already carrying the artifact
+    prefix are left alone.
     Args:
         args_json: JSON list of string arguments passed after 'ffmpeg -y',
                    e.g. '["-i", "slide_01.jpg", "-vf", "scale=1280:720", "slide_01.mp4"]'.
@@ -198,14 +219,11 @@ def run_ffmpeg(args_json: str) -> str:
     if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
         raise ValueError("args_json must be a JSON list of strings")
 
-    # Guard against path traversal in file arguments
-    for arg in args:
-        if ("/" in arg or "\\" in arg) and not arg.startswith("[") and "=" not in arg:
-            _read_art(arg)
+    args = [(_artifact_arg(a) if _is_path_arg(a) else a) for a in args]
 
     proc = subprocess.run(
         ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *args],
-        cwd=str(ARTIFACT_ROOT),
+        cwd=str(WORKSPACE),
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -322,13 +340,23 @@ def mark_slide_done(slide_num: int, video_file: str, audio_file: str) -> str:
         video_file: Path to the finished slide MP4 (e.g., 'slide_01.mp4').
         audio_file: Path to the slide narration WAV (e.g., 'slide_01.wav').
     """
+    def settle(path: str) -> str:
+        """The path as recorded in the manifest, relative to the artifact dir. If the file
+        ended up in the project root instead, move it into the artifact dir first."""
+        target = _resolve_art(path)
+        source = target if target.exists() else _read_art(path)
+        if source.exists() and source != target:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(source), str(target))
+        return target.relative_to(ARTIFACT_ROOT).as_posix() if target.is_relative_to(ARTIFACT_ROOT) else str(target)
+
     slides = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     found = False
     for s in slides:
         if int(s["slide"]) == int(slide_num):
             s["status"] = "done"
-            s["video_file"] = video_file
-            s["audio_file"] = audio_file
+            s["video_file"] = settle(video_file)
+            s["audio_file"] = settle(audio_file)
             s.pop("feedback", None)
             found = True
     if not found:
@@ -519,7 +547,8 @@ chart_artist = build_agent(
 server = StdioServerParameters(
     command=sys.executable,
     args=[str(WORKSPACE / "diffsynth-media-generator" / "server.py")],
-    cwd=str(ARTIFACT_ROOT),  # the server saves whatever 'output' it is handed, relative to cwd
+    cwd=str(WORKSPACE),
+    env={**os.environ, "SMOL_ARTIFACT_ROOT": str(ARTIFACT_ROOT)},
 )
 
 import inspect

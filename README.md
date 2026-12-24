@@ -42,4 +42,4 @@ Use code with caution.
 
 Output
 
-Everything the pipeline generates goes into a single directory — run/ by default, or whatever SMOL_ARTIFACT_DIR points at: the 20 slide MP4s and WAVs, generated art under run/assets/, the mux scratch folder, run/deck_manifest.json, and the finished 5-minute run/lightning_talk.mp4. The project root keeps only code, skills/ and research_notes.md, so starting a fresh production is just deleting run/.
+Everything the pipeline generates goes into a single directory — run/ by default, or whatever SMOL_ARTIFACT_DIR points at: the 20 slide MP4s and WAVs, generated art under run/assets/, the mux scratch folder, run/deck_manifest.json, and the finished 5-minute run/lightning_talk.mp4. The process working directory stays at the project root — only output paths are redirected — so the root keeps only code, skills/ and research_notes.md, and starting a fresh production is just deleting run/.

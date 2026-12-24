@@ -6,9 +6,11 @@
 - Prefer calling existing tools and skills over writing custom scripts from scratch.
 - **Artifact Directory (`run/`):** every file the pipeline generates — `slide_XX.mp4`, `slide_XX.wav`, `assets/...`,
   the mux scratch folder, `deck_manifest.json`, and the finished `lightning_talk.mp4` — lives under `run/`
-  (auto-created; override with `SMOL_ARTIFACT_DIR`). Pass plain relative names (`slide_03.wav`, `assets/icon.png`):
-  the tools resolve them inside `run/` and reject paths that try to escape it, so the project root keeps only code,
-  `skills/`, and `research_notes.md`. Wiping a production means deleting one folder, and the next run starts clean.
+  (auto-created; override with `SMOL_ARTIFACT_DIR`). The working directory stays the **project root**; only output
+  paths are redirected. So write `slide_03.wav` or `run/slide_03.wav` — the tools treat both as
+  `run/slide_03.wav`, and a `savefig`/`anim.save` in a chart script needs the `run/` prefix because that sandbox is
+  not path-rewritten. Never `../`, and never an absolute path outside the project. Wiping a production means
+  deleting one folder, and the project root keeps only code, `skills/`, and `research_notes.md`.
 - **MCP Tool Parameters:** every parameter must carry a top-level JSON `type`, and optional ones must also set
   `"nullable": true` — in a FastMCP server that means
   `Annotated[int, Field(default=0, json_schema_extra={"nullable": True})] = 0`, never `width: int | None = None`.

@@ -6,9 +6,10 @@ description: Render Ken Burns clips from still images, mux variable-length Ignit
 # Recipes
 
 Always call `load_skill("ffmpeg-video-assembly")` first. Every slide output MUST be 1280x720, 16 fps, `yuv420p`, and 44.1kHz stereo AAC.
-Every path in these recipes is relative to the artifact directory (`run/`), so pass bare filenames such as `slide_03.mp4`
-or `assets/bg_dark.png` — never `../`, never an absolute path. `run_ffmpeg` already runs with that directory as its cwd,
-which is why `slide_01.mp4` in a recipe means `run/slide_01.mp4`.
+FFmpeg runs from the project root and every file argument is routed into the artifact directory, so a bare name like
+`slide_03.mp4` means `run/slide_03.mp4` and `assets/bg_dark.png` means `run/assets/bg_dark.png` — write either form,
+never `../` and never an absolute path. In a Matplotlib script there is no rewriting, so save to the `run/`-prefixed
+path given in your prompt.
 
 1. **Timing (Measure, Never Guess):**
    - Call `get_speech_timing("AUD.wav")` right after `text_to_speech`. It returns `speech_end`, `words_per_second`, and
