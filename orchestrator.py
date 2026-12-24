@@ -70,23 +70,73 @@ def _read_art(rel_path: str) -> Path:
     return target if target.exists() else _resolve_ws(str(rel_path))
 
 
-def _is_path_arg(arg: str) -> bool:
-    """A bare ffmpeg file argument (not a flag, filter graph, or lavfi descriptor)."""
-    return bool(arg) and ("/" in arg or "\\" in arg) and not arg.startswith(("[", "-")) and "=" not in arg
+# Which ffmpeg options eat the next argument, so the walk knows what it is looking at.
+_FILE_OPTIONS = {"-i", "-filter_script", "-filter_script:v", "-filter_script:a", "-textfile"}
+_VALUE_OPTIONS = {
+    "-f", "-c", "-c:v", "-c:a", "-codec", "-vcodec", "-acodec", "-map", "-vf", "-af",
+    "-filter", "-filter_complex", "-pix_fmt", "-preset", "-crf", "-profile:a", "-profile:v",
+    "-b", "-b:a", "-b:v", "-ar", "-ac", "-r", "-fpsmax", "-s", "-t", "-ss", "-to", "-t:a",
+    "-safe", "-movflags", "-loglevel", "-frames:v", "-loop", "-thread_count", "-tpad",
+    "-apad", "-shortest_buf", "-sample_aspect_ratio", "-aspect", "-sn", "-dual_mono_mode",
+}
+_MEDIA_SUFFIX = {".mp4", ".mov", ".mkv", ".webm", ".wav", ".mp3", ".aac", ".png", ".jpg",
+                 ".jpeg", ".webp", ".bmp", ".gif", ".txt", ".srt"}
+_PSEUDO_INPUT = ("pipe:", "fd:", "http:", "https:", "rtmp:", "rtp:", "udp:", "tcp:", "concat:")
 
 
-def _artifact_arg(arg: str) -> str:
-    """Turn an ffmpeg file argument into an absolute path. Existing files are found
-    wherever they live; anything yet to be written is created under the artifact dir.
-    Needed because the process cwd stays at the project root."""
+def _is_file_value(arg: str) -> bool:
+    """A real filename rather than a codec, a pixel format, a lavfi descriptor
+    ('color=c=...:s=...') or a pseudo input ('pipe:0', 'http://...')."""
+    return bool(arg) and "=" not in arg and not arg.startswith(_PSEUDO_INPUT)
+
+
+def _route_ffmpeg_args(args: list[str]) -> list[str]:
+    """Point ffmpeg's file arguments at the artifact directory.
+
+    Options are consumed by name, because the argument that matters is often a bare
+    filename like 'slide_07.mp4' with no separator to spot it by -- and 'libx264' or
+    'yuv420p' must never be touched.
+    """
+    routed, i = [], 0
+    while i < len(args):
+        arg = args[i]
+        if arg.startswith("-") and len(arg) > 1:
+            routed.append(arg)
+            nxt = args[i + 1] if i + 1 < len(args) else None
+            if arg in _FILE_OPTIONS and nxt is not None:
+                routed.append(_artifact_arg(nxt, input_arg=True) if _is_file_value(nxt) else nxt)
+                i += 2
+                continue
+            if arg in _VALUE_OPTIONS and nxt is not None:
+                routed.append(nxt)
+                i += 2
+                continue
+            i += 1
+            continue
+
+        looks_like_file = _is_file_value(arg) and (
+            "/" in arg or "\\" in arg or Path(arg).suffix.lower() in _MEDIA_SUFFIX
+        )
+        routed.append(_artifact_arg(arg) if looks_like_file else arg)
+        i += 1
+    return routed
+
+
+def _artifact_arg(arg: str, input_arg: bool = False) -> str:
+    """Turn an ffmpeg file argument into an absolute path. Needed because the process
+    cwd stays at the project root: outputs always land in the artifact dir (otherwise an
+    older file of the same name would silently keep being overwritten in the root), while
+    inputs are read from wherever they actually are."""
     given = Path(arg)
     if given.is_absolute():
         return str(given.resolve())
-    existing = _read_art(arg)
-    if existing.exists():
-        return str(existing)
+    if input_arg:
+        existing = _read_art(arg)
+        if existing.exists():
+            return str(existing)
     out = _resolve_art(arg)
-    out.parent.mkdir(parents=True, exist_ok=True)
+    if not input_arg:
+        out.parent.mkdir(parents=True, exist_ok=True)
     return str(out)
 
 @tool
@@ -219,7 +269,7 @@ def run_ffmpeg(args_json: str) -> str:
     if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
         raise ValueError("args_json must be a JSON list of strings")
 
-    args = [(_artifact_arg(a) if _is_path_arg(a) else a) for a in args]
+    args = _route_ffmpeg_args(args)
 
     proc = subprocess.run(
         ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *args],
@@ -344,7 +394,15 @@ def mark_slide_done(slide_num: int, video_file: str, audio_file: str) -> str:
         """The path as recorded in the manifest, relative to the artifact dir. If the file
         ended up in the project root instead, move it into the artifact dir first."""
         target = _resolve_art(path)
-        source = target if target.exists() else _read_art(path)
+        source = target
+        if not source.exists():
+            # Look in the places a stray write actually lands: the root, under either the
+            # given path or just its basename ('run/slide_07.mp4' -> '<root>/slide_07.mp4').
+            for guess in (str(path), Path(str(path)).name):
+                candidate = _resolve_ws(guess)
+                if candidate.exists():
+                    source = candidate
+                    break
         if source.exists() and source != target:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(source), str(target))
