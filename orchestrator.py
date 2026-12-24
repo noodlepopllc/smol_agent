@@ -330,6 +330,15 @@ model = QwenSafeServerModel(
 
 MANIFEST_PATH = ARTIFACT_ROOT / "deck_manifest.json"
 
+
+def _write_manifest(slides: list) -> None:
+    """Write the manifest, keeping the copy beside it first: it holds the only record of
+    the deck plan (titles, narration, per-slide state), so no single bad write should be
+    able to end a production."""
+    if MANIFEST_PATH.is_file():
+        shutil.copy2(MANIFEST_PATH, MANIFEST_PATH.with_name("deck_manifest.prev.json"))
+    MANIFEST_PATH.write_text(json.dumps(slides, indent=2), encoding="utf-8")
+
 @tool
 def save_deck_plan(plan_json: str) -> str:
     """Save or resume the ordered 20-slide production plan in deck_manifest.json.
@@ -361,7 +370,7 @@ def save_deck_plan(plan_json: str) -> str:
         else:
             s.setdefault("status", "pending")
 
-    MANIFEST_PATH.write_text(json.dumps(slides, indent=2), encoding="utf-8")
+    _write_manifest(slides)
     todo = [
         {"slide": s["slide"], "status": s["status"], "feedback": s.get("feedback", "")}
         for s in slides
@@ -419,7 +428,7 @@ def mark_slide_done(slide_num: int, video_file: str, audio_file: str) -> str:
             found = True
     if not found:
         raise ValueError(f"Slide {slide_num} not found in deck_manifest.json")
-    MANIFEST_PATH.write_text(json.dumps(slides, indent=2), encoding="utf-8")
+    _write_manifest(slides)
     remaining = [
         {"slide": s["slide"], "status": s["status"], "feedback": s.get("feedback", "")}
         for s in slides
