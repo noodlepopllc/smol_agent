@@ -14,10 +14,12 @@ from smolagents import (
 )
 from skills import SkillLibrary, build_agent
 
+import io
 import json
 import subprocess
 from pathlib import Path
 import soundfile as sf
+from PIL import Image
 
 WORKSPACE = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd().resolve()
 
@@ -123,8 +125,9 @@ def save_deck_plan(plan_json: str) -> str:
     Preserves slides marked 'done' and re-queues any 'pending' or 'rejected' slides.
     Args:
         plan_json: JSON list of 20 slide objects, each with keys:
-                   'slide' (1..20), 'title', 'visual_type' ('chart'|'image'|'bullets'|'broll'),
-                   'narration', and 'status'.
+                   'slide' (1..20), 'title', 'visual_type' ('chart'|'image'|'bullets'),
+                   'narration', and 'status'. Image slides also take 'on_image_text':
+                   the 2-6 words from the narration the art must display.
     """
     slides = json.loads(plan_json)
     if len(slides) != 20:
@@ -212,6 +215,115 @@ def read_research(file_path: str) -> str:
     return target.read_text(encoding="utf-8")
 
 
+# --- Visual QA: look at the pixels with the same vision model the deck is served by ---
+
+_DECK_BG_RGB = (11, 16, 32)
+_MAX_FRAMES = 8
+
+
+def _describe_images(parts: list, prompt: str) -> str:
+    """Ask the vision model about one or more prepared frames. `parts` is (label, PIL.Image)."""
+    content: list = [{"type": "text", "text": prompt}]
+    for label, img in parts:
+        if label:
+            content.append({"type": "text", "text": label})
+        content.append({"type": "image", "image": img})
+    response = model.generate(
+        [ChatMessage(role=MessageRole.USER, content=content)], max_tokens=2048, temperature=0.1
+    )
+    return response.content or ""
+
+
+def _flatten(img) -> "Image.Image":
+    """Show alpha the way the slide will show it: composited on the deck background."""
+    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+        rgba = img.convert("RGBA")
+        plate = Image.new("RGBA", rgba.size, _DECK_BG_RGB + (255,))
+        plate.alpha_composite(rgba)
+        return plate.convert("RGB")
+    return img.convert("RGB")
+
+
+@tool
+def inspect_image(image_path: str, prompt: str = "Describe what you see and check for visual issues.") -> str:
+    """Inspect a generated PNG/JPG with the vision model before it reaches a slide.
+    Use it to confirm the on-image wording matches the narration, that no chroma
+    backdrop or watermark survived keying, and that a backdrop stays dark enough
+    to hold white text. Alpha assets are reported as composited on the deck
+    background, which is what the audience will see.
+    Args:
+        image_path: Workspace-relative path to the image (.png or .jpg).
+        prompt: What to check, e.g. 'Quote any text visible in the image verbatim.'
+    """
+    src = _resolve_ws(image_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"Image file not found: {image_path}")
+    if src.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
+        raise ValueError(f"Not an image file: {image_path}")
+    with Image.open(src) as im:
+        im.thumbnail((768, 768))
+        frame = _flatten(im)
+    return _describe_images([(None, frame)], f"Image under review: {image_path}\n\n{prompt}")
+
+
+@tool
+def inspect_video(video_path: str, prompt: str = "Describe what you see and check for visual issues.", frames: int = 4) -> str:
+    """Inspect an MP4 by sampling frames spread across its whole length.
+    Use it on the silent `slide_XX.mp4` to confirm the framing survives the Ken
+    Burns zoom, that nothing is cut off or frozen, and again on the muxed slide.
+    Args:
+        video_path: Workspace-relative path to the video (.mp4 or .mov).
+        prompt: What to check, e.g. 'Is the headline still inside frame at the end?'
+        frames: How many frames to sample, evenly spread (1-8).
+    """
+    src = _resolve_ws(video_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"Video file not found: {video_path}")
+    if src.suffix.lower() not in (".mp4", ".mov", ".mkv", ".webm"):
+        raise ValueError(f"Not a video file: {video_path}")
+
+    count = max(1, min(int(frames), _MAX_FRAMES))
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(src)],
+        capture_output=True, text=True,
+    )
+    try:
+        duration = float(probe.stdout.strip())
+    except ValueError:
+        duration = 0.0
+    interval = max(duration / count, 0.04) if duration > 0 else 0.25
+
+    # One ffmpeg pass: even-spaced frames out of a single PNG stream, split on the signature.
+    proc = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(src),
+         "-vf", f"fps=1/{interval:.6f},scale=768:-2", "-frames:v", str(count),
+         "-f", "image2pipe", "-c:v", "png", "pipe:1"],
+        cwd=str(WORKSPACE), capture_output=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Frame extraction failed for {video_path}:\n{proc.stderr.decode('utf-8', 'replace')[-800:]}")
+
+    data, sig = proc.stdout, b"\x89PNG\r\n\x1a\n"
+    starts: list[int] = []
+    pos = 0
+    while True:
+        nxt = data.find(sig, pos)
+        if nxt < 0:
+            break
+        starts.append(nxt)
+        pos = nxt + len(sig)
+    if not starts:
+        raise RuntimeError(f"No frames could be decoded from {video_path}.")
+
+    parts = []
+    for i, start in enumerate(starts):
+        end = starts[i + 1] if i + 1 < len(starts) else len(data)
+        with Image.open(io.BytesIO(data[start:end])) as frame_img:
+            frame_img.load()
+            parts.append((f"Frame {i + 1} of {len(starts)}, t={i * interval:.2f}s", _flatten(frame_img)))
+    return _describe_images(parts, f"Video under review: {video_path} ({duration:.1f}s).\n\n{prompt}")
+
+
 _TTS_CACHE = None
 
 @tool
@@ -248,10 +360,14 @@ lpe.MAX_EXECUTION_TIME = 300  # Fallback if installed smolagents version reads m
 chart_artist = build_agent(
     library,
     name="chart_artist",
-    description="Writes and runs Matplotlib animations (1280x720, 16fps) for data charts and animated bullet slides.",
+    description=(
+        "Writes and runs Matplotlib animations (1280x720, 16fps) for data charts and animated bullet "
+        "slides, compositing any PNG icons/illustrations/backdrops named in the prompt and drawing all "
+        "chart text (including the narration caption) itself."
+    ),
     model=model,
     tools=[],
-    additional_authorized_imports=["math", "numpy", "matplotlib", "matplotlib.*", "json", "textwrap"],
+    additional_authorized_imports=["math", "numpy", "matplotlib", "matplotlib.*", "PIL", "PIL.*", "json", "textwrap"],
     executor_kwargs={"timeout_seconds": 300},
     max_steps=6,
 )
@@ -283,19 +399,22 @@ with ToolCollection.from_mcp(server, trust_remote_code=True) as tc:
         agent_cls=ToolCallingAgent,
         name="media_producer",
         description=(
-            "Generates static images or optional short B-roll via generate_media, "
-            "synthesizes narration via text_to_speech, and runs FFmpeg recipes from the "
-            "'ffmpeg-video-assembly' skill using run_ffmpeg."
+            "Generates and edits PNGs via generate_media (SenseNova U1: stills with in-scene wording, "
+            "alpha icons/cutouts, 1280x720 chart backdrops, and reference-guided edits that reuse an "
+            "approved look), synthesizes narration via text_to_speech, runs FFmpeg recipes "
+            "(Ken Burns motion, muxing, stitching) from the 'ffmpeg-video-assembly' skill using "
+            "run_ffmpeg, and visually QA's its output with inspect_image/inspect_video."
         ),
         model=model,
-        tools=[*tc.tools, text_to_speech, get_audio_duration, write_workspace_file, run_ffmpeg],
+        tools=[*tc.tools, text_to_speech, get_audio_duration, write_workspace_file, run_ffmpeg,
+               inspect_image, inspect_video],
         max_steps=60,
     )
 
     # --- 4. Top-Level Manager Agent ---
     manager = ToolCallingAgent(
         model=model,
-        tools=[read_research, save_deck_plan, mark_slide_done],
+        tools=[read_research, save_deck_plan, mark_slide_done, inspect_image, inspect_video],
         managed_agents=[chart_artist, media_producer],
         max_steps=75,
         verbosity_level=2,
@@ -304,6 +423,7 @@ with ToolCollection.from_mcp(server, trust_remote_code=True) as tc:
 
     result = manager.run(
         "Read 'research_notes.md' and produce a 20-slide (15 seconds each) narrated Ignite lightning talk "
-        "saved as 'lightning_talk.mp4'. Mix animated data charts, animated bullet slides, static images with "
-        "Ken Burns motion, and optional short B-roll where appropriate."
+        "saved as 'lightning_talk.mp4'. Mix animated data charts, animated bullet slides, and still images "
+        "given motion by Ken Burns. Every still image must display the words it is illustrating, and charts "
+        "may use generated alpha icons and backdrops that media_producer prepares first."
     )

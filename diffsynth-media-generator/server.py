@@ -10,8 +10,8 @@ PROJECT_DIR = Path.cwd().resolve()
 UTILS_DIR = PROJECT_DIR / "utils"
 LOG_FILE = SERVER_DIR / "diffsynth_worker.log"
 
-IMAGE_SCRIPT = UTILS_DIR / "zimage.py"
-VIDEO_SCRIPT = UTILS_DIR / "wanvideo.py"  # Match your video script filename
+IMAGE_SCRIPT = UTILS_DIR / "sensenova.py"
+MAX_REFERENCES = 4
 
 mcp = FastMCP("diffsynth-media")
 
@@ -19,7 +19,20 @@ class MediaResult(BaseModel):
     type: str
     path: str
 
-async def _run_worker_async(script_path: Path, prompt: str, output: str, ctx: Context) -> None:
+def _resolve_in_project(rel_or_abs_path: str, label: str) -> Path:
+    path = Path(rel_or_abs_path)
+    path = path if path.is_absolute() else (PROJECT_DIR / path)
+    path = path.resolve()
+    if not path.is_relative_to(PROJECT_DIR):
+        raise ValueError(f"{label} escapes the project directory: {rel_or_abs_path}")
+    if not path.is_file():
+        raise FileNotFoundError(f"{label} not found: {path}")
+    return path
+
+
+async def _run_worker_async(
+    script_path: Path, prompt: str, output: str, ctx: Context, extra_args: list[str] | None = None
+) -> None:
     if not script_path.is_file():
         raise FileNotFoundError(f"Worker script not found: {script_path}")
 
@@ -29,6 +42,7 @@ async def _run_worker_async(script_path: Path, prompt: str, output: str, ctx: Co
         str(script_path),
         "-P", prompt,
         "-O", output,
+        *(extra_args or []),
     ]
 
     env = os.environ.copy()
@@ -39,7 +53,7 @@ async def _run_worker_async(script_path: Path, prompt: str, output: str, ctx: Co
     env["DIFFSYNTH_SKIP_DOWNLOAD"] = "True"
 
     with open(LOG_FILE, "a", encoding="utf-8", errors="replace") as log_f:
-        log_f.write(f"\n=== START {script_path.name} | prompt={prompt!r} ===\n")
+        log_f.write(f"\n=== START {script_path.name} | args={cmd[3:]!r} ===\n")
         log_f.flush()
 
         proc = await asyncio.create_subprocess_exec(
@@ -72,18 +86,56 @@ async def _run_worker_async(script_path: Path, prompt: str, output: str, ctx: Co
         raise RuntimeError(f"{script_path.name} failed (exit {proc.returncode}):\n{tail}")
 
 @mcp.tool()
-async def generate_media(prompt: str, media_type: str, output: str, ctx: Context) -> MediaResult:
+async def generate_media(
+    prompt: str,
+    output: str,
+    ctx: Context,
+    references: list[str] | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    alpha: bool = False,
+    seed: int | None = None,
+) -> MediaResult:
+    """Generate or edit a PNG with the SenseNova U1 image pipeline.
+
+    Args:
+        prompt: Description of the image. Name any on-image wording in quotes
+            (SenseNova renders short headlines, signs and labels well); keep the
+            rest of the scene text-free. For icons and overlays that must sit on
+            a chart, add "isolated on a solid flat #FF00FF magenta background,
+            uniform colour, no gradient", state the subject's own colours, and
+            set alpha=True.
+        output: Output path without extension, saved as <output>.png.
+        references: Existing PNG/JPG paths to edit or draw style from (character,
+            brand look, a previously generated icon). Omit for a fresh image.
+        width: Pixel width, rounded up to a multiple of 32 (default 832).
+        height: Pixel height, rounded up to a multiple of 32 (default 480). Ask
+            1280x736 for a full-slide backdrop; 720 silently becomes 736 and the
+            assembly crops to 16:9 either way.
+        alpha: Key the chroma backdrop to a real alpha channel for icons,
+            cutouts and overlays. Name the subject's own colours too, or the
+            backdrop hue bleeds into it.
+        seed: Fix the seed to re-render a variant of an approved composition.
+    """
     clean_output = str(Path(output).with_suffix(""))
     out_base = str((PROJECT_DIR / clean_output).resolve()) if not os.path.isabs(clean_output) else clean_output
 
-    if media_type == "image":
-        await _run_worker_async(IMAGE_SCRIPT, prompt, out_base, ctx)
-        return MediaResult(type="image", path=f"{out_base}.jpg")
-    elif media_type == "video":
-        await _run_worker_async(VIDEO_SCRIPT, prompt, out_base, ctx)
-        return MediaResult(type="video", path=f"{out_base}.mp4")
-    else:
-        raise ValueError("media_type must be 'image' or 'video'")
+    extra_args: list[str] = []
+    if references and len(references) > MAX_REFERENCES:
+        raise ValueError(f"at most {MAX_REFERENCES} reference images are supported, got {len(references)}")
+    for ref in references or []:
+        extra_args += ["-I", str(_resolve_in_project(ref, "reference image"))]
+    if width:
+        extra_args += ["-W", str(int(width))]
+    if height:
+        extra_args += ["-H", str(int(height))]
+    if seed is not None:
+        extra_args += ["-E", str(int(seed))]
+    if alpha:
+        extra_args.append("-A")
+
+    await _run_worker_async(IMAGE_SCRIPT, prompt, out_base, ctx, extra_args)
+    return MediaResult(type="image", path=f"{out_base}.png")
 
 if __name__ == "__main__":
     mcp.run()

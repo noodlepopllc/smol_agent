@@ -10,14 +10,28 @@
 - Target 20 slides at 15.0 seconds per slide (5 minutes total).
 - Keep each slide's narration between 28 and 36 words (~13-14 seconds spoken) so it fits cleanly inside the 15-second window.
 - Pass base filenames without file extensions to media and audio tools (e.g., `slide_01`, not `slide_01.wav`).
-- Balance visual types across the deck: use animated charts for data, static images with Ken Burns motion for concepts/metaphors, and short B-roll only where motion adds clear value.
-- **Image Prompt Rule (No Baked-In Text):** When calling `generate_media` (or delegating image creation), NEVER include titles, words, labels, or resolution strings (like `1920x1080`) in the visual prompt. Always end every image prompt with `"no text, no words, no letters, no watermark"`, and add titles via FFmpeg lower-third banners instead.
+- Balance visual types across the deck: animated Matplotlib charts for data, SenseNova stills with Ken Burns motion for concepts, metaphors, and scene/establishing shots. All motion in stills comes from Ken Burns — there is no generated video footage.
+- **Image Text Rule (Stills Must Speak the Narration):** Every standalone image must carry the words it is illustrating. SenseNova renders short copy accurately, so put one 2-6 word phrase taken from that slide's narration *into the scene* as something diegetic — a shop sign, poster, chalkboard, monitor, or printed shirt — e.g. `... a workshop wall sign reading "GPU VRAM IS THE BOTTLENECK"`. Keep every other letter out of the frame: no watermark, no caption band, no resolution strings. Give `generate_media` the slide's narration alongside the prompt so the wording always matches what is being spoken.
+- **Chart Copy Is Matplotlib's Job:** On `chart` and `bullets` slides, never bake text into generated art. `chart_artist` draws the headline, every label, and a one-line caption quoting the narration, so chart text stays sharp and editable.
+- **Ken Burns Motion:** For every still-image slide, `media_producer` must `load_skill("ffmpeg-video-assembly")`
+  and use its Ken Burns recipe verbatim: `zoompan` renders at `s=2560x1440` and only then downscales to
+  `1280x720` with lanczos. Zooming straight to `1280x720` makes the picture vibrate side to side
+  (measured 0.67 px of per-frame jitter vs 0.17 px supersampled).
+- **Visual QA Before Anything Is Marked Done:** Do not trust a prompt — look at the pixels with the same model that renders the deck.
+  - Every generated still: `inspect_image(path, 'Quote verbatim any text visible in the image.')`, then compare the quote to `on_image_text`. Wrong, garbled, or extra letters means regenerate before it is ever composited. For a chart backdrop also ask whether it is dark and low-contrast enough for white text.
+  - Every `slide_XX.mp4`: `inspect_video(path, 'Is the title bar legible in every frame? Does the picture zoom or is it frozen? Quote any text you read.', 4)` — 4 frames is enough for a 15s slide, 8 only for a stitch check.
+  - A slide with a `rejected` status must be re-inspected before `mark_slide_done`.
+- **Art Assets For Charts (icons, images, backdrops):** Have `media_producer` build them under `assets/` FIRST, then pass those paths to `chart_artist` in the delegation prompt.
+  - Icons and cutouts: `alpha: true` plus `"isolated on a solid flat #FF00FF magenta background, uniform colour, no gradient"`. The worker measures that backdrop and turns it into a real alpha channel — magenta measured cleanest in testing (0.3% feathered edge, no spill in the kept pixels).
+  - **Name the subject's own colours.** Say "a white coffee cup icon with a dark outline", not just "a coffee cup icon on #00FF00": an unnamed subject inherits the backdrop's hue, which is how a green backdrop turned a coffee cup green. Keep the subject lighter than the plate it lands on — a black icon on a navy chart is invisible.
+  - Backdrops: `width: 1280, height: 736`. The pipeline rounds every dimension up to a multiple of 32 (asking 720 yields 736 anyway) and assembly crops to 16:9. One dark low-contrast image reused across a section.
+  - Consistency: pass the earlier image via `references: [...]` to edit it or match its style instead of re-rolling a new look.
 
 # Execution Workflow (Follow Strictly in Order)
 
-1. **Read & Plan First:** Call `read_research("research_notes.md")`, then immediately call `save_deck_plan(...)` with all 20 slides (1 through 20) before generating ANY audio, charts, or images.
+1. **Read & Plan First:** Call `read_research("research_notes.md")`, then immediately call `save_deck_plan(...)` with all 20 slides (1 through 20) before generating ANY audio, charts, or images. Give every `image` slide an `on_image_text` field: the 2-6 words from its narration that the art must display.
 2. **Process Strictly 1 -> 20:** Work through slides 1 to 20 in exact numerical order (`slide_01` .. `slide_20`). Never skip ahead.
-   - For `chart` or `bullets` slides (Slides 1, 2, 3, 4, 5, 6, 9, 10, 11, 14, 15, 16, 20): delegate to `chart_artist` to render `slide_XX.mp4` (15.0s, 1280x720).
-   - For `image` or optional `broll` slides (Slides 7, 8, 12, 13, 17, 18, 19): delegate to `media_producer` to generate the image/clip, apply Ken Burns motion into `slide_XX.mp4` (15.0s), and synthesize `slide_XX.wav`.
+   - For `chart` or `bullets` slides (Slides 1, 2, 3, 4, 5, 6, 9, 10, 11, 14, 15, 16, 20): if the slide needs an icon, illustration, or backdrop, delegate to `media_producer` first to render them into `assets/`, then delegate to `chart_artist` with the narration, the verified figures, and those asset paths to render `slide_XX.mp4` (15.0s, 1280x720). Otherwise delegate straight to `chart_artist`.
+   - For `image` slides (Slides 7, 8, 12, 13, 17, 18, 19): delegate to `media_producer` with the slide's full narration and title, and require the image to show the narration phrase in-scene, to apply Ken Burns motion into `slide_XX.mp4` (15.0s), and to synthesize `slide_XX.wav`.
    - Synthesize `slide_XX.wav` (~30–35 words) for every slide and call `mark_slide_done(slide_num, ...)` immediately after each slide completes.
 3. **Final Stitch:** Only after `mark_slide_done` reports `Remaining slides in order: []`, assemble `slide_01`..`slide_20` into `lightning_talk.mp4`.

@@ -1,40 +1,58 @@
 {
   "name": "diffsynth-media-generator",
   "version": "1.0.0",
-  "description": "Unified image/video generation using DiffSynth Z-Image and Wan2.1 T2V pipelines.",
+  "description": "Image generation and editing using the DiffSynth SenseNova U1 pipeline.",
   "entry_point": "server.py",
   "commands": {
     "generate_media": {
-      "description": "Generate an image or video using DiffSynth pipelines.",
+      "description": "Generate or edit a PNG with the SenseNova U1 image pipeline.",
       "params": {
         "type": "object",
         "properties": {
           "prompt": {
             "type": "string",
-            "description": "Text prompt for generation."
+            "description": "Text prompt for generation. Quote any on-image wording. For alpha assets add 'isolated on a solid flat #FF00FF magenta background, uniform colour, no gradient' and state the subject's own colours so the backdrop hue does not tint it."
           },
-          "media_type": {
-            "type": "string",
-            "enum": ["image", "video"],
-            "description": "Choose between image or video generation."
+          "references": {
+            "type": "array",
+            "items": { "type": "string" },
+            "maxItems": 4,
+            "description": "Existing image paths to edit or match the style of. Omit for a fresh image."
+          },
+          "width": {
+            "type": "integer",
+            "description": "Pixel width, rounded up to a multiple of 32 (default 832). Use 1280 for full-slide backdrops."
+          },
+          "height": {
+            "type": "integer",
+            "description": "Pixel height, rounded up to a multiple of 32 (default 480). Use 736 for full-slide backdrops; 720 becomes 736 anyway."
+          },
+          "alpha": {
+            "type": "boolean",
+            "description": "Key the chroma backdrop to a real alpha channel (icons, cutouts, overlays). Name the subject's own colours so the backdrop hue does not bleed into it.",
+            "default": false
+          },
+          "seed": {
+            "type": "integer",
+            "description": "Fix the seed to re-render a variant of an approved composition."
           },
           "output": {
             "type": "string",
-            "description": "Output filename without extension."
+            "description": "Output filename without extension, written as <output>.png."
           }
         },
-        "required": ["prompt", "media_type", "output"]
+        "required": ["prompt", "output"]
       },
       "result": {
         "type": "object",
         "properties": {
           "type": {
             "type": "string",
-            "description": "Returned media type."
+            "description": "Always \"image\"."
           },
           "path": {
             "type": "string",
-            "description": "Path to the generated file."
+            "description": "Path to the generated PNG."
           }
         }
       }

@@ -1,6 +1,6 @@
 ---
 name: ffmpeg-video-assembly
-description: Render Ken Burns clips, mux variable-length Ignite slides (>=15s matched to audio duration) with freeze-frame or ping-pong B-roll, and concatenate the final MP4 using run_ffmpeg.
+description: Render Ken Burns clips from still images, mux variable-length Ignite slides (>=15s matched to audio duration) with a freeze-frame on the final frame, and concatenate the final MP4 using run_ffmpeg.
 ---
 
 # Recipes
@@ -11,18 +11,20 @@ Always call `load_skill("ffmpeg-video-assembly")` first. Every slide output MUST
    - Call `get_audio_duration("AUD.wav")` to get `dur` in seconds.
    - Compute `TARGET_DUR = max(15.0, round(dur + 0.6, 2))` (at least 15.0s, or 0.6s longer than the narration so no word is ever cut off).
 
-2. **Ken Burns Static Image to `TARGET_DUR` Clip:**
+2. **Ken Burns Stilled Image to `TARGET_DUR` Clip (JPG or alpha PNG):**
+   - Use this recipe for every non-chart visual (concepts, metaphors, scene/establishing shots); all motion in stills comes from Ken Burns since no video footage is generated.
    - Compute `FRAMES = int(round(TARGET_DUR * 16))`.
-   - Escape colons (`\:`) and strip single/double quotes inside `TITLE`.
-   - Call `run_ffmpeg` with:
-     `["-i", "IN.jpg", "-vf", "scale=1600:900:force_original_aspect_ratio=increase,crop=1600:900,zoompan=z='min(zoom+0.0008,1.12)':d=FRAMES:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1280x720:fps=16,drawbox=x=0:y=ih-84:w=iw:h=84:color=#0B1020@0.78:t=fill,drawtext=text='TITLE':fontcolor=#F2F5FA:fontsize=28:x=36:y=h-56", "-c:v", "libx264", "-pix_fmt", "yuv420p", "OUT.mp4"]`
+   - Escape colons (`\:`) and strip single/double quotes inside `TITLE`. `TITLE` is the slide title only — the words the narrator is saying belong *inside* the artwork, so never duplicate them here.
+   - Call `run_ffmpeg` with (the `color` plate sits behind the image, which is what makes an alpha PNG encodable and keeps cutouts on the deck background; opaque JPGs are unaffected):
+     `["-f", "lavfi", "-i", "color=c=0x0B1020:s=2560x1440:r=1:d=1", "-i", "IN.png", "-filter_complex", "[1:v]scale=2560:1440:flags=lanczos:force_original_aspect_ratio=increase,crop=2560:1440,format=rgba[fg];[0:v][fg]overlay=0:0:format=auto,format=rgb24,zoompan=z='min(zoom+0.0008,1.12)':d=FRAMES:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=2560x1440:fps=16,scale=1280:720:flags=lanczos,drawbox=x=0:y=ih-84:w=iw:h=84:color=#0B1020@0.78:t=fill,drawtext=fontfile='C\\:/Windows/Fonts/arial.ttf':text='TITLE':fontcolor=#F2F5FA:fontsize=28:x=36:y=h-56", "-c:v", "libx264", "-pix_fmt", "yuv420p", "OUT.mp4"]`
+   - **Render the zoom at double size and downscale — never `zoompan` straight to `1280x720`.** `zoompan` rounds its crop origin to whole *input* pixels, so on a 1600x900 plate the framing jumps by up to a full plate pixel per frame: a visible side-to-side vibration on every Ken Burns shot, and it gets worse the further the pan travels. Working at 2560x1440 and downsampling to 1280x720 with lanczos makes each rounding step half a display pixel. Measured as frame-to-frame centroid acceleration (noise floor 0.010 px): 0.67 px with the old 1600x900→720 render, **0.17 px** with this one. `scale=eval=frame` + `crop` does *not* fix it (0.67 px), and supersampling without the final lanczos downscale does not either.
+   - **Give `drawtext` an explicit `fontfile` on Windows.** Without one it tries fontconfig, which is absent, and the whole FFmpeg process dies with an access violation (`0xC0000005`) rather than a clean error — the slide just never appears. The path must be quoted with an escaped colon, and because `run_ffmpeg` parses JSON you write `C\\:` in `args_json` so FFmpeg receives `C\:`. Keep `drawbox`/`drawtext` *after* the final downscale so text stays crisp instead of being resampled.
+   - Never hand alpha to libx264 directly: the `overlay` + `format=rgb24` pair must flatten it first, and `zoompan` must come *after* it so it receives a single frame (otherwise `d=FRAMES` multiplies per frame and the clip explodes).
 
 3. **Mux Visual + Audio to Exact `TARGET_DUR` Slide:**
-   - **Standard / Freeze on Final Frame (use for all charts, Ken Burns clips, and directional B-roll):**
-     `tpad=stop_mode=clone:stop_duration=TARGET_DUR` holds the final video frame until `TARGET_DUR` so shorter clips (such as 5s Wan2.1 B-roll or 15s charts when audio is 17s) never cut off early.
+   - **Freeze on Final Frame (use for all charts and Ken Burns clips):**
+     `tpad=stop_mode=clone:stop_duration=TARGET_DUR` holds the final frame until `TARGET_DUR` so shorter visuals (such as a 15s chart when audio runs 17s) never cut off early.
      `["-i", "VIS.mp4", "-i", "AUD.wav", "-map", "0:v:0", "-map", "1:a:0", "-vf", "scale=1280:720:flags=lanczos:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,fps=16,tpad=stop_mode=clone:stop_duration=TARGET_DUR", "-af", "apad=whole_dur=TARGET_DUR,aresample=44100", "-t", "TARGET_DUR", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2", "SLIDE_MUXED.mp4"]`
-   - **Ping-Pong Loop (optional for ambient/atmospheric ~5s B-roll):**
-     `["-i", "BROLL.mp4", "-i", "AUD.wav", "-filter_complex", "[0:v]scale=1280:720:flags=lanczos:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,fps=16,split=4[f1][r1_in][f2][r2_in];[r1_in]reverse,trim=start_frame=1[rev1];[f2]trim=start_frame=1[f2_t];[r2_in]reverse,trim=start_frame=1[rev2];[f1][rev1][f2_t][rev2]concat=n=4:v=1:a=0[v]", "-map", "[v]", "-map", "1:a:0", "-af", "apad=whole_dur=TARGET_DUR,aresample=44100", "-t", "TARGET_DUR", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2", "SLIDE_MUXED.mp4"]`
 
 4. **Concatenate All 20 Muxed Slides into Final Talk:**
    - Call `write_workspace_file("_mux_tmp/concat.txt", ...)` containing `file 'slide_01_muxed.mp4'` through `file 'slide_20_muxed.mp4'` (all saved inside `_mux_tmp/`).

@@ -7,7 +7,8 @@ Key Engineering Patterns Demonstrated
 
 1. Subprocess-Isolated MCP Server (diffsynth-media-generator/server.py)
 	• Diffusion libraries (DiffSynth-Studio, tqdm, CUDA logs) write directly to stdout/stderr, which corrupts MCP's JSON-RPC stdio transport.
-	• server.py invokes utils/zimage.py (Z-Image-Turbo) and utils/wan_video.py (Wan2.1-T2V-1.3B) as isolated child processes with output redirected directly to a log file—preventing pipe deadlocks and releasing 100% of GPU VRAM upon exit.
+	• server.py invokes utils/sensenova.py (SenseNova U1.6-8B-MoT) as an isolated child process with output redirected directly to a log file—preventing pipe deadlocks and releasing 100% of GPU VRAM upon exit. One tool does both text-to-image and reference-guided editing, which is how the deck keeps a single look across icons, illustrations and 1280x720 chart backdrops. SenseNova renders short on-image copy accurately, so stills carry the words they illustrate while Matplotlib owns every word on a chart. Slide motion comes from FFmpeg Ken Burns passes over these stills, not from a text-to-video model.
+	• Alpha for icons and cutouts is produced, not inherited: the pipeline is a 3-channel pixel DiT, so the model paints a backdrop instead of emitting a transparent PNG, and the edit path flattens RGBA inputs onto white. Assets are therefore prompted onto a flat chroma colour (green #00FF00 works best; blue when the subject contains green) and the worker measures that colour from the frame edge, keys only the backdrop that touches the border, and un-blends the fringe, yielding a genuine RGBA alpha channel that Matplotlib and FFmpeg composite directly.
 2. Skills (SKILL.md) vs. Deterministic @tool Boundaries
 	• CodeAgent + SKILL.md (skills/infographic-video-builder/): Used where creative code generation shines—rendering custom, animated Matplotlib data charts (1280x720, 16 fps) from verified figures.
 	• Deterministic @tool Wrappers: Used for repeatable media plumbing (text_to_speech, ken_burns_slide, assemble_lightning_talk) to avoid multi-step token explosion on boilerplate FFmpeg/audio commands.
@@ -32,7 +33,7 @@ Use code with caution.
 Run the Pipeline
 
 1. Update api_base and model_id in orchestrator.py to point to your OpenAI-compatible model server.
-2. Ensure local model weights for Tongyi-MAI/Z-Image-Turbo and Wan-AI/Wan2.1-T2V-1.3B are available under ./models (or enable downloads in utils/).
+2. Ensure local model weights for SenseNova/SenseNova-U1.6-8B-MoT and its 8-step LoRA are available under ./models (or enable downloads in utils/). utils/zimage.py (Tongyi-MAI/Z-Image-Turbo) is kept for manual runs but is no longer wired into the MCP server.
 3. Run the orchestrator:
 bash
 uv run python orchestrator.py
