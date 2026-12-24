@@ -6,6 +6,8 @@ loras/
 _mux_tmp/
 ignite_build/
 talk_build/
+run/
+deck_manifest.json
 *.log
 *.mp4
 *.wav

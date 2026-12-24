@@ -8,8 +8,10 @@ from pydantic import BaseModel, Field
 from mcp.server.fastmcp import FastMCP, Context
 
 SERVER_DIR = Path(__file__).resolve().parent
-PROJECT_DIR = Path.cwd().resolve()
-UTILS_DIR = PROJECT_DIR / "utils"
+REPO_ROOT = SERVER_DIR.parent
+UTILS_DIR = REPO_ROOT / "utils"  # located from this file, never from cwd
+# Generated files belong to the run, which is the cwd the orchestrator starts us in.
+ARTIFACT_ROOT = Path.cwd().resolve()
 LOG_FILE = SERVER_DIR / "diffsynth_worker.log"
 
 IMAGE_SCRIPT = UTILS_DIR / "sensenova.py"
@@ -22,14 +24,17 @@ class MediaResult(BaseModel):
     path: str
 
 def _resolve_in_project(rel_or_abs_path: str, label: str) -> Path:
+    """Find an input image: the artifact directory first, then anywhere in the repo."""
     path = Path(rel_or_abs_path)
-    path = path if path.is_absolute() else (PROJECT_DIR / path)
-    path = path.resolve()
-    if not path.is_relative_to(PROJECT_DIR):
-        raise ValueError(f"{label} escapes the project directory: {rel_or_abs_path}")
-    if not path.is_file():
-        raise FileNotFoundError(f"{label} not found: {path}")
-    return path
+    for root in (ARTIFACT_ROOT, REPO_ROOT):
+        resolved = (path if path.is_absolute() else root / path).resolve()
+        if not resolved.is_relative_to(REPO_ROOT):
+            continue
+        if resolved.is_file():
+            return resolved
+    if not path.is_absolute() and (ARTIFACT_ROOT / path).resolve().is_relative_to(REPO_ROOT):
+        raise FileNotFoundError(f"{label} not found: {(ARTIFACT_ROOT / path).resolve()}")
+    raise ValueError(f"{label} not found inside the project: {rel_or_abs_path}")
 
 
 async def _run_worker_async(
@@ -60,7 +65,7 @@ async def _run_worker_async(
 
         proc = await asyncio.create_subprocess_exec(
             *cmd,
-            cwd=str(PROJECT_DIR),
+            cwd=str(ARTIFACT_ROOT),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=log_f,
             stderr=asyncio.subprocess.STDOUT,
@@ -137,7 +142,11 @@ async def generate_media(
     prompt) to get a transparent one.
     """
     clean_output = str(Path(output).with_suffix(""))
-    out_base = str((PROJECT_DIR / clean_output).resolve()) if not os.path.isabs(clean_output) else clean_output
+    if clean_output.startswith(("./", "../")) or os.path.isabs(clean_output):
+        out_base = str(Path(clean_output).resolve())
+    else:
+        out_base = str((ARTIFACT_ROOT / clean_output).resolve())
+    Path(out_base).parent.mkdir(parents=True, exist_ok=True)
 
     extra_args: list[str] = []
     refs = references or []

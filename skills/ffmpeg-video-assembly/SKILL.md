@@ -6,10 +6,24 @@ description: Render Ken Burns clips from still images, mux variable-length Ignit
 # Recipes
 
 Always call `load_skill("ffmpeg-video-assembly")` first. Every slide output MUST be 1280x720, 16 fps, `yuv420p`, and 44.1kHz stereo AAC.
+Every path in these recipes is relative to the artifact directory (`run/`), so pass bare filenames such as `slide_03.mp4`
+or `assets/bg_dark.png` — never `../`, never an absolute path. `run_ffmpeg` already runs with that directory as its cwd,
+which is why `slide_01.mp4` in a recipe means `run/slide_01.mp4`.
 
-1. **Audio-Matched Slide Duration (Never Clip Speech):**
-   - Call `get_audio_duration("AUD.wav")` to get `dur` in seconds.
-   - Compute `TARGET_DUR = max(15.0, round(dur + 0.6, 2))` (at least 15.0s, or 0.6s longer than the narration so no word is ever cut off).
+1. **Timing (Measure, Never Guess):**
+   - Call `get_speech_timing("AUD.wav")` right after `text_to_speech`. It returns `speech_end`, `words_per_second`, and
+     `fits_window`. If `fits_window` is true the audio is final — take `speech_end` from it, do not re-synthesize.
+   - `TARGET_DUR = max(15.0, round(speech_end + 0.6, 2))`. A narration of 11-13s is normal: the remaining time is
+     **silent hold**, and `apad` in the mux recipe fills it. Never stretch, trim, or silence-strip the WAV to hit 15.0s.
+   - **Never `atempo`, `asetrate`, or silence removal on narration.** If `fits_window` is false, the script is too long:
+     rewrite it with fewer words and synthesize once more.
+   - For a slide with on-screen lines, call `get_speech_timing("AUD.wav", phrases_json='["line one", "line two"]')` and
+     hand `chart_artist` the `cues` map so each line appears when it is spoken: `cue_frame = int(round(cue_sec * 16))`.
+     Cues are accurate to about ±0.1s (`small` and `large-v3` word starts agree to a median of 0.08s), which is
+     1-2 frames at 16fps — never chase finer precision than that.
+   - The `words` array doubles as a transcript check: read it against the slide's narration in `deck_manifest.json`.
+     If the spoken words differ from the script, the take is wrong — fix the script or the take, do not ship it,
+     because on-image text and captions are required to quote what is actually said.
 
 2. **Ken Burns Stilled Image to `TARGET_DUR` Clip (JPG or alpha PNG):**
    - Use this recipe for every non-chart visual (concepts, metaphors, scene/establishing shots); all motion in stills comes from Ken Burns since no video footage is generated.

@@ -15,7 +15,8 @@ dependencies = [
     "pillow",
     "diffsynth[quant]",
     "scipy",
-    "soundfile"
+    "soundfile",
+    "faster-whisper>=1.2.1",
 ]
 
 [tool.uv.sources]

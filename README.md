@@ -23,6 +23,7 @@ Prerequisites
 • NVIDIA GPU with CUDA support (tested with 16 GB–24 GB VRAM using EntroPack INT8 quantization)
 • ffmpeg installed and available on PATH
 • An OpenAI-compatible LLM endpoint (e.g., Qwen3.8-Flash-Next or Qwen4-35B-A3B via vLLM, SGLang, or llama.cpp)
+• Internet on first run only, to fetch the faster-whisper "small" model (~460 MB into ~/.cache/huggingface) used by get_speech_timing. It runs on CPU, so it never competes with SenseNova for VRAM, and aligns a 15s narration in ~2.5s.
 
 Install Dependencies
 
@@ -33,9 +34,12 @@ Use code with caution.
 Run the Pipeline
 
 1. Update api_base and model_id in orchestrator.py to point to your OpenAI-compatible model server.
-2. Ensure local model weights for SenseNova/SenseNova-U1.6-8B-MoT and its 8-step LoRA are available under ./models (or enable downloads in utils/). utils/zimage.py (Tongyi-MAI/Z-Image-Turbo) is kept for manual runs but is no longer wired into the MCP server.
+2. Ensure local model weights for SenseNova/SenseNova-U1.6-8B-MoT and its 8-step LoRA are available under ./models (or enable downloads in utils/). utils/zimage.py (Tongyi-MAI/Z-Image-Turbo) is kept for manual runs but is no longer wired into the MCP server. The worker pins DIFFSYNTH_MODEL_BASE_PATH to this ./models directory, so weights resolve no matter which directory the pipeline runs from.
 3. Run the orchestrator:
 bash
 uv run python orchestrator.py
 Use code with caution.
-The completed 5-minute presentation is saved to lightning_talk.mp4 in the project root.
+
+Output
+
+Everything the pipeline generates goes into a single directory — run/ by default, or whatever SMOL_ARTIFACT_DIR points at: the 20 slide MP4s and WAVs, generated art under run/assets/, the mux scratch folder, run/deck_manifest.json, and the finished 5-minute run/lightning_talk.mp4. The project root keeps only code, skills/ and research_notes.md, so starting a fresh production is just deleting run/.

@@ -16,12 +16,28 @@ from skills import SkillLibrary, build_agent
 
 import io
 import json
+import re
 import subprocess
+from math import gcd
 from pathlib import Path
+import numpy as np
 import soundfile as sf
 from PIL import Image
+from scipy.signal import resample_poly
 
 WORKSPACE = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd().resolve()
+
+# Every file the pipeline generates -- slide MP4s and WAVs, generated art, ffmpeg scratch,
+# the deck manifest and the final lightning_talk.mp4 -- lives in ONE directory so wiping a
+# run means deleting one folder. The MCP image server reads the same variable (passed via
+# env) so both halves of the pipeline write in step.
+ARTIFACT_DIR = os.environ.get("SMOL_ARTIFACT_DIR", "run")
+ARTIFACT_ROOT = (WORKSPACE / ARTIFACT_DIR).resolve()
+ARTIFACT_ROOT.mkdir(parents=True, exist_ok=True)
+# Run the whole process from inside it: chart_artist's `anim.save("slide_01.mp4")` and any
+# relative path a recipe builds then land here instead of scattering over the repo root.
+os.chdir(ARTIFACT_ROOT)
+
 
 def _resolve_ws(rel_path: str) -> Path:
     p = (WORKSPACE / rel_path).resolve()
@@ -29,32 +45,151 @@ def _resolve_ws(rel_path: str) -> Path:
         raise ValueError(f"Path escapes workspace: {rel_path}")
     return p
 
+
+def _resolve_art(rel_path: str) -> Path:
+    """Where a generated file goes: always inside the artifact directory."""
+    p = Path(str(rel_path))
+    if not p.is_absolute() and ARTIFACT_DIR != "." and p.parts[:1] == (ARTIFACT_DIR,):
+        p = Path(*p.parts[1:])  # already artifact-relative; don't double the prefix
+    p = p.resolve() if p.is_absolute() else (ARTIFACT_ROOT / p).resolve()
+    if not p.is_relative_to(ARTIFACT_ROOT):
+        raise ValueError(
+            f"Generated files must stay inside {ARTIFACT_DIR}/: '{rel_path}' escapes it. "
+            "Pass a plain relative name such as 'slide_03.wav' or 'assets/icon.png'."
+        )
+    return p
+
+
+def _read_art(rel_path: str) -> Path:
+    """Read a generated file: the artifact directory first, then anywhere else in the
+    repo, so absolute paths and leftovers from an earlier run still resolve."""
+    try:
+        target = _resolve_art(rel_path)
+    except ValueError:
+        return _resolve_ws(str(rel_path))
+    return target if target.exists() else _resolve_ws(str(rel_path))
+
 @tool
 def get_audio_duration(wav_path: str) -> float:
-    """Return the duration in seconds of a WAV audio file in the workspace.
+    """Return the duration in seconds of a WAV audio file.
     Args:
-        wav_path: Workspace-relative path to the WAV file (e.g., 'slide_01.wav').
+        wav_path: Path to the WAV file, relative to the artifact directory (e.g., 'slide_01.wav').
     """
-    src = _resolve_ws(wav_path)
+    src = _read_art(wav_path)
     if not src.is_file():
         raise FileNotFoundError(f"Audio file not found: {src}")
     return float(sf.info(str(src)).duration)
 
+_WHISPER = None
+SLIDE_WINDOW_S = 15.0
+
+
+def _get_whisper():
+    """Whisper runs on CPU: the GPU is SenseNova's, and 'small'/int8 aligns 15s of
+    speech in ~3s, which is all this needs."""
+    global _WHISPER
+    if _WHISPER is None:
+        os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+        from faster_whisper import WhisperModel
+        _WHISPER = WhisperModel("small", device="cpu", compute_type="int8")
+    return _WHISPER
+
+
+def _cue_times(phrases: list, words: list) -> dict:
+    """Start time of each on-screen line, by sliding it across the recognised words."""
+    from difflib import SequenceMatcher
+
+    tokens = [re.sub(r"[^a-z0-9]", "", w["w"].lower()) for w in words]
+    cues = {}
+    for phrase in phrases:
+        want = [t for t in (re.sub(r"[^a-z0-9]", "", t.lower()) for t in phrase.split()) if t]
+        if not want:
+            continue
+        best, best_ratio = None, 0.0
+        for i in range(max(1, len(tokens) - len(want) + 1)):
+            ratio = SequenceMatcher(None, want, tokens[i:i + len(want)]).ratio()
+            if ratio > best_ratio:
+                best, best_ratio = i, ratio
+        cues[phrase] = round(words[best]["start"], 2) if best_ratio >= 0.5 else None
+    return cues
+
+
+@tool
+def get_speech_timing(wav_path: str, phrases_json: str = "[]") -> str:
+    """Measure exactly WHEN a narration WAV is spoken, word by word (Whisper alignment).
+    Use this instead of estimating timing from word counts: it reports the true
+    duration, where speech starts and ends, the measured speaking rate, and the cue
+    time for each on-screen line you pass. Timing a slide means placing visuals at
+    these times; it never means altering the audio.
+    Args:
+        wav_path: Path to the narration WAV inside the artifact directory (e.g. 'slide_03.wav').
+        phrases_json: JSON list of on-screen lines (bullets, caption lines) whose
+            start times you want, e.g. '["Nicotine rewires the brain", "90% drop"]'.
+    """
+    src = _read_art(wav_path)
+    if not src.is_file():
+        return f"Error: Audio file not found: {wav_path}"
+
+    audio, sr = sf.read(str(src), always_2d=True)
+    mono = audio.mean(axis=1).astype(np.float32)
+    if sr != 16000:  # decode here rather than letting faster-whisper open the file
+        g = gcd(16000, sr)
+        mono = resample_poly(mono, 16000 // g, sr // g).astype(np.float32)
+
+    segments, _ = _get_whisper().transcribe(mono, word_timestamps=True, language="en", beam_size=5)
+    words = [{"w": w.word.strip(), "start": round(float(w.start), 2), "end": round(float(w.end), 2)}
+             for seg in segments for w in seg.words]
+    if not words:
+        return "Error: no speech recognised in this WAV - resynthesize the narration."
+
+    duration = round(len(mono) / 16000, 2)
+    speech_end = words[-1]["end"]
+    rate = len(words) / max(0.01, words[-1]["end"] - words[0]["start"])
+    try:
+        phrases = json.loads(phrases_json) if phrases_json else []
+    except json.JSONDecodeError:  # agents sometimes paste a plain list of lines
+        phrases = [p.strip() for p in re.split(r"[\n;]+", phrases_json)]
+    phrases = [p for p in phrases if isinstance(p, str) and p.strip()]
+
+    if speech_end > SLIDE_WINDOW_S:
+        excess = speech_end - SLIDE_WINDOW_S
+        advice = (f"OVER the {SLIDE_WINDOW_S}s window by {excess:.1f}s: cut about "
+                  f"{max(1, round(excess * rate))} words and rewrite the script shorter, then synthesize "
+                  f"once more. Never speed the audio up and never re-take the same script.")
+    else:
+        advice = (f"Fits: {SLIDE_WINDOW_S - speech_end:.1f}s of silence is normal and allowed - hold the "
+                  f"slide static to fill the window. Do not re-take this audio.")
+    return json.dumps({
+        "file": wav_path,
+        "duration": duration,
+        "speech_start": words[0]["start"],
+        "speech_end": speech_end,
+        "word_count": len(words),
+        "words_per_second": round(rate, 2),
+        "fits_window": speech_end <= SLIDE_WINDOW_S,
+        "advice": advice,
+        "cues": _cue_times(phrases, words) if phrases else {},
+        "words": words,
+    })
+
+
 @tool
 def write_workspace_file(rel_path: str, content: str) -> str:
-    """Write text content (such as an FFmpeg concat list) to a file inside the workspace.
+    """Write text content (such as an FFmpeg concat list) to a file in the artifact directory.
     Args:
-        rel_path: Workspace-relative file path (e.g., '_mux_tmp/concat.txt').
+        rel_path: File path relative to the artifact directory (e.g., '_mux_tmp/concat.txt').
         content: Text content to write.
     """
-    target = _resolve_ws(rel_path)
+    target = _resolve_art(rel_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
     return str(target.relative_to(WORKSPACE))
 
 @tool
 def run_ffmpeg(args_json: str) -> str:
-    """Execute ffmpeg with a JSON list of CLI arguments inside the workspace.
+    """Execute ffmpeg; relative paths resolve inside the artifact directory, so writing
+    'slide_01.mp4' creates '<artifact_dir>/slide_01.mp4' and reading 'assets/icon.png'
+    finds '<artifact_dir>/assets/icon.png'.
     Args:
         args_json: JSON list of string arguments passed after 'ffmpeg -y',
                    e.g. '["-i", "slide_01.jpg", "-vf", "scale=1280:720", "slide_01.mp4"]'.
@@ -66,11 +201,11 @@ def run_ffmpeg(args_json: str) -> str:
     # Guard against path traversal in file arguments
     for arg in args:
         if ("/" in arg or "\\" in arg) and not arg.startswith("[") and "=" not in arg:
-            _resolve_ws(arg)
+            _read_art(arg)
 
     proc = subprocess.run(
         ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *args],
-        cwd=str(WORKSPACE),
+        cwd=str(ARTIFACT_ROOT),
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -97,7 +232,15 @@ class QwenSafeServerModel(OpenAIServerModel):
                     content=[{"type": "text", "text": "Execute the task described above."}],
                 )
             )
-        return super().generate(fixed, *args, **kwargs)
+        resp = super().generate(fixed, *args, **kwargs)
+        # Guard against vLLM returning finish_reason='tool_calls' with empty content & tool_calls=None
+        if not (resp.content or "").strip() and not getattr(resp, "tool_calls", None):
+            retry_kwargs = dict(kwargs)
+            extra = dict(retry_kwargs.get("extra_body") or getattr(self, "extra_body", {}) or {})
+            extra["chat_template_kwargs"] = {"enable_thinking": False}
+            retry_kwargs["extra_body"] = extra
+            resp = super().generate(fixed, *args, **retry_kwargs)
+        return resp
 
 
 model = QwenSafeServerModel(
@@ -117,7 +260,7 @@ model = QwenSafeServerModel(
     },
 )
 
-MANIFEST_PATH = WORKSPACE / "deck_manifest.json"
+MANIFEST_PATH = ARTIFACT_ROOT / "deck_manifest.json"
 
 @tool
 def save_deck_plan(plan_json: str) -> str:
@@ -252,10 +395,10 @@ def inspect_image(image_path: str, prompt: str = "Describe what you see and chec
     to hold white text. Alpha assets are reported as composited on the deck
     background, which is what the audience will see.
     Args:
-        image_path: Workspace-relative path to the image (.png or .jpg).
+        image_path: Path to the image (.png or .jpg), relative to the artifact directory.
         prompt: What to check, e.g. 'Quote any text visible in the image verbatim.'
     """
-    src = _resolve_ws(image_path)
+    src = _read_art(image_path)
     if not src.is_file():
         raise FileNotFoundError(f"Image file not found: {image_path}")
     if src.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
@@ -272,11 +415,11 @@ def inspect_video(video_path: str, prompt: str = "Describe what you see and chec
     Use it on the silent `slide_XX.mp4` to confirm the framing survives the Ken
     Burns zoom, that nothing is cut off or frozen, and again on the muxed slide.
     Args:
-        video_path: Workspace-relative path to the video (.mp4 or .mov).
+        video_path: Path to the video (.mp4 or .mov), relative to the artifact directory.
         prompt: What to check, e.g. 'Is the headline still inside frame at the end?'
         frames: How many frames to sample, evenly spread (1-8).
     """
-    src = _resolve_ws(video_path)
+    src = _read_art(video_path)
     if not src.is_file():
         raise FileNotFoundError(f"Video file not found: {video_path}")
     if src.suffix.lower() not in (".mp4", ".mov", ".mkv", ".webm"):
@@ -343,7 +486,8 @@ def text_to_speech(text: str, output: str) -> str:
         _TTS_CACHE = (tts, voice)
     tts, voice = _TTS_CACHE
 
-    out_wav = _resolve_ws(str(Path(output).with_suffix(".wav")))
+    out_wav = _resolve_art(str(Path(output).with_suffix(".wav")))
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
     pcm = tts.generate_audio(voice, text).squeeze().cpu().numpy().astype(np.float32)
     sf.write(str(out_wav), pcm, tts.sample_rate)
     return out_wav.name
@@ -352,7 +496,7 @@ def text_to_speech(text: str, output: str) -> str:
 # (Plus your @tool wrappers for `ken_burns_slide` and `mux_and_stitch_deck`)
 
 # --- 2. Skill-backed CodeAgent for Charts & Animated Slides ---
-library = SkillLibrary(roots=["skills"])
+library = SkillLibrary(roots=[str(WORKSPACE / "skills")])
 
 import smolagents.local_python_executor as lpe
 lpe.MAX_EXECUTION_TIME = 300  # Fallback if installed smolagents version reads module constant
@@ -375,7 +519,7 @@ chart_artist = build_agent(
 server = StdioServerParameters(
     command=sys.executable,
     args=[str(WORKSPACE / "diffsynth-media-generator" / "server.py")],
-    cwd=str(WORKSPACE),
+    cwd=str(ARTIFACT_ROOT),  # the server saves whatever 'output' it is handed, relative to cwd
 )
 
 import inspect
@@ -401,13 +545,14 @@ with ToolCollection.from_mcp(server, trust_remote_code=True, structured_output=F
         description=(
             "Generates and edits PNGs via generate_media (SenseNova U1: stills with in-scene wording, "
             "alpha icons/cutouts, 1280x720 chart backdrops, and reference-guided edits that reuse an "
-            "approved look), synthesizes narration via text_to_speech, runs FFmpeg recipes "
+            "approved look), synthesizes narration via text_to_speech and times it with "
+            "get_speech_timing (word-level cue times; never stretch or re-take audio), runs FFmpeg recipes "
             "(Ken Burns motion, muxing, stitching) from the 'ffmpeg-video-assembly' skill using "
             "run_ffmpeg, and visually QA's its output with inspect_image/inspect_video."
         ),
         model=model,
-        tools=[*tc.tools, text_to_speech, get_audio_duration, write_workspace_file, run_ffmpeg,
-               inspect_image, inspect_video],
+        tools=[*tc.tools, text_to_speech, get_audio_duration, get_speech_timing, write_workspace_file,
+               run_ffmpeg, inspect_image, inspect_video],
         max_steps=60,
     )
 

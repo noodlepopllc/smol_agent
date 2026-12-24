@@ -4,6 +4,11 @@
 - Use workspace-relative paths. Do not write outside PWD or follow symlinks that escape it.
 - Check existing tools, skills, and workspace files before creating new files.
 - Prefer calling existing tools and skills over writing custom scripts from scratch.
+- **Artifact Directory (`run/`):** every file the pipeline generates — `slide_XX.mp4`, `slide_XX.wav`, `assets/...`,
+  the mux scratch folder, `deck_manifest.json`, and the finished `lightning_talk.mp4` — lives under `run/`
+  (auto-created; override with `SMOL_ARTIFACT_DIR`). Pass plain relative names (`slide_03.wav`, `assets/icon.png`):
+  the tools resolve them inside `run/` and reject paths that try to escape it, so the project root keeps only code,
+  `skills/`, and `research_notes.md`. Wiping a production means deleting one folder, and the next run starts clean.
 - **MCP Tool Parameters:** every parameter must carry a top-level JSON `type`, and optional ones must also set
   `"nullable": true` — in a FastMCP server that means
   `Annotated[int, Field(default=0, json_schema_extra={"nullable": True})] = 0`, never `width: int | None = None`.
@@ -14,7 +19,11 @@
 # Lightning Talk Rules (20 x 15s Ignite Format)
 
 - Target 20 slides at 15.0 seconds per slide (5 minutes total).
-- Keep each slide's narration between 28 and 36 words (~13-14 seconds spoken) so it fits cleanly inside the 15-second window.
+- **Narration Length:** this voice runs 2.4-2.6 words/sec, so 15.0s holds ~36 words *with no margin*. Write
+  **28-32 words** (~12s of speech). Silence is free and welcome: a slide with 11s of speech and 4s of hold is
+  correct, and `get_speech_timing` reports exactly how much. If a take lands over the window, **rewrite it
+  shorter** — drop a clause — and synthesize again once. Never `atempo`/speed it up, never strip its
+  silences, and never re-take the same script hoping for a faster reading (slide 3 burned 8 takes that way).
 - Pass base filenames without file extensions to media and audio tools (e.g., `slide_01`, not `slide_01.wav`).
 - Balance visual types across the deck: animated Matplotlib charts for data, SenseNova stills with Ken Burns motion for concepts, metaphors, and scene/establishing shots. All motion in stills comes from Ken Burns — there is no generated video footage.
 - **Image Text Rule (Stills Must Speak the Narration):** Every standalone image must carry the words it is illustrating. SenseNova renders short copy accurately, so put one 2-6 word phrase taken from that slide's narration *into the scene* as something diegetic — a shop sign, poster, chalkboard, monitor, or printed shirt — e.g. `... a workshop wall sign reading "GPU VRAM IS THE BOTTLENECK"`. Keep every other letter out of the frame: no watermark, no caption band, no resolution strings. Give `generate_media` the slide's narration alongside the prompt so the wording always matches what is being spoken.
@@ -39,5 +48,9 @@
 2. **Process Strictly 1 -> 20:** Work through slides 1 to 20 in exact numerical order (`slide_01` .. `slide_20`). Never skip ahead.
    - For `chart` or `bullets` slides (Slides 1, 2, 3, 4, 5, 6, 9, 10, 11, 14, 15, 16, 20): if the slide needs an icon, illustration, or backdrop, delegate to `media_producer` first to render them into `assets/`, then delegate to `chart_artist` with the narration, the verified figures, and those asset paths to render `slide_XX.mp4` (15.0s, 1280x720). Otherwise delegate straight to `chart_artist`.
    - For `image` slides (Slides 7, 8, 12, 13, 17, 18, 19): delegate to `media_producer` with the slide's full narration and title, and require the image to show the narration phrase in-scene, to apply Ken Burns motion into `slide_XX.mp4` (15.0s), and to synthesize `slide_XX.wav`.
-   - Synthesize `slide_XX.wav` (~30–35 words) for every slide and call `mark_slide_done(slide_num, ...)` immediately after each slide completes.
+   - Synthesize `slide_XX.wav` (28-32 words) for every slide, then call `get_speech_timing("slide_XX.wav")` once:
+     if `fits_window` is true the audio is final — rewrite shorter and re-synthesize only if it is false. Pass the
+     `cues` it returns on to whoever animates the slide, and never edit that WAV with FFmpeg afterwards
+     (`slide_03.wav` came out at 44.1kHz with a different script because of hand-made audio takes).
+     Call `mark_slide_done(slide_num, ...)` immediately after each slide completes.
 3. **Final Stitch:** Only after `mark_slide_done` reports `Remaining slides in order: []`, assemble `slide_01`..`slide_20` into `lightning_talk.mp4`.
