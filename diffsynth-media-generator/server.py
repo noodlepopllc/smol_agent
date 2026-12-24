@@ -2,7 +2,9 @@ import asyncio
 import os
 import sys
 from pathlib import Path
-from pydantic import BaseModel
+from typing import Annotated, Any
+
+from pydantic import BaseModel, Field
 from mcp.server.fastmcp import FastMCP, Context
 
 SERVER_DIR = Path(__file__).resolve().parent
@@ -85,51 +87,69 @@ async def _run_worker_async(
         tail = LOG_FILE.read_text(encoding="utf-8", errors="replace")[-2000:]
         raise RuntimeError(f"{script_path.name} failed (exit {proc.returncode}):\n{tail}")
 
+def _opt(description: str, default: Any) -> Any:
+    """Field() for an optional MCP parameter that smolagents can actually read.
+
+    The mcpadapt bridge stamps ``"type": "string"`` onto any property without a
+    top-level ``type``, and ``int | None`` serializes to ``anyOf`` only -- which made
+    every call with a real int fail as "has type 'integer' but should be 'string'".
+    A plain type plus ``nullable`` keeps both the type and the optionality.
+    """
+    return Field(default=default, description=description, json_schema_extra={"nullable": True})
+
+
 @mcp.tool()
 async def generate_media(
-    prompt: str,
-    output: str,
+    prompt: Annotated[str, Field(
+        description="Image description. Name any on-image wording in quotes (SenseNova renders short "
+                    "headlines and labels well); keep the rest of the scene text-free. For an alpha asset "
+                    "add 'isolated on a solid flat #FF00FF magenta background, uniform colour, no gradient' "
+                    "and state the subject's own colours so the backdrop hue does not tint it."
+    )],
+    output: Annotated[str, Field(
+        description="Output path without extension, saved as <output>.png (e.g. 'assets/bg_dark')."
+    )],
     ctx: Context,
-    references: list[str] | None = None,
-    width: int | None = None,
-    height: int | None = None,
-    alpha: bool = False,
-    seed: int | None = None,
+    references: Annotated[list[str], _opt(
+        "Existing PNG/JPG paths to edit or draw style from (a previously approved look, an icon to vary). "
+        "Omit for a fresh image.", []
+    )] = [],
+    width: Annotated[int, _opt(
+        "Pixel width; rounds up to a multiple of 32. 0 keeps the worker default (832). Use 1280 for a "
+        "full-slide backdrop.", 0
+    )] = 0,
+    height: Annotated[int, _opt(
+        "Pixel height; rounds up to a multiple of 32. 0 keeps the worker default (480). Use 736 for a "
+        "full-slide backdrop -- 720 becomes 736 anyway and assembly crops to 16:9 either way.", 0
+    )] = 0,
+    alpha: Annotated[bool, _opt(
+        "Key the chroma backdrop to a real alpha channel (icons, cutouts, chart overlays). Name the "
+        "subject's own colours too, or the backdrop hue bleeds into it.", False
+    )] = False,
+    seed: Annotated[int, _opt(
+        "Fix the seed to re-render a variant of an approved composition. -1 keeps the worker default.", -1
+    )] = -1,
 ) -> MediaResult:
-    """Generate or edit a PNG with the SenseNova U1 image pipeline.
+    """Generate or edit a PNG with the DiffSynth SenseNova U1 image pipeline.
 
-    Args:
-        prompt: Description of the image. Name any on-image wording in quotes
-            (SenseNova renders short headlines, signs and labels well); keep the
-            rest of the scene text-free. For icons and overlays that must sit on
-            a chart, add "isolated on a solid flat #FF00FF magenta background,
-            uniform colour, no gradient", state the subject's own colours, and
-            set alpha=True.
-        output: Output path without extension, saved as <output>.png.
-        references: Existing PNG/JPG paths to edit or draw style from (character,
-            brand look, a previously generated icon). Omit for a fresh image.
-        width: Pixel width, rounded up to a multiple of 32 (default 832).
-        height: Pixel height, rounded up to a multiple of 32 (default 480). Ask
-            1280x736 for a full-slide backdrop; 720 silently becomes 736 and the
-            assembly crops to 16:9 either way.
-        alpha: Key the chroma backdrop to a real alpha channel for icons,
-            cutouts and overlays. Name the subject's own colours too, or the
-            backdrop hue bleeds into it.
-        seed: Fix the seed to re-render a variant of an approved composition.
+    Text-to-image when 'references' is empty, image editing when it names existing
+    files. Output is always a PNG; set alpha=True (with a magenta backdrop in the
+    prompt) to get a transparent one.
     """
     clean_output = str(Path(output).with_suffix(""))
     out_base = str((PROJECT_DIR / clean_output).resolve()) if not os.path.isabs(clean_output) else clean_output
 
     extra_args: list[str] = []
-    if references and len(references) > MAX_REFERENCES:
-        raise ValueError(f"at most {MAX_REFERENCES} reference images are supported, got {len(references)}")
-    for ref in references or []:
+    refs = references or []
+    if len(refs) > MAX_REFERENCES:
+        raise ValueError(f"at most {MAX_REFERENCES} reference images are supported, got {len(refs)}")
+    for ref in refs:
         extra_args += ["-I", str(_resolve_in_project(ref, "reference image"))]
-    if width:
+    if width and width > 0:
         extra_args += ["-W", str(int(width))]
-    if height:
+    if height and height > 0:
         extra_args += ["-H", str(int(height))]
-    if seed is not None:
+    if seed is not None and seed >= 0:
         extra_args += ["-E", str(int(seed))]
     if alpha:
         extra_args.append("-A")

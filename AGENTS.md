@@ -4,6 +4,12 @@
 - Use workspace-relative paths. Do not write outside PWD or follow symlinks that escape it.
 - Check existing tools, skills, and workspace files before creating new files.
 - Prefer calling existing tools and skills over writing custom scripts from scratch.
+- **MCP Tool Parameters:** every parameter must carry a top-level JSON `type`, and optional ones must also set
+  `"nullable": true` — in a FastMCP server that means
+  `Annotated[int, Field(default=0, json_schema_extra={"nullable": True})] = 0`, never `width: int | None = None`.
+  A `X | None` argument serializes to `anyOf` with no top-level `type`, smolagents' MCP bridge then relabels it
+  `string`, and *every* call fails with `has type 'integer' but should be 'string'`. When calling any MCP tool,
+  omit optional parameters; never send `""` as a placeholder for one.
 
 # Lightning Talk Rules (20 x 15s Ignite Format)
 

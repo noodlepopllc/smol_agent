@@ -17,24 +17,33 @@
             "type": "array",
             "items": { "type": "string" },
             "maxItems": 4,
-            "description": "Existing image paths to edit or match the style of. Omit for a fresh image."
+            "nullable": true,
+            "default": [],
+            "description": "Existing image paths to edit or match the style of. Omit, or pass [], for a fresh image. Never pass a string."
           },
           "width": {
             "type": "integer",
-            "description": "Pixel width, rounded up to a multiple of 32 (default 832). Use 1280 for full-slide backdrops."
+            "nullable": true,
+            "default": 0,
+            "description": "Pixel width, rounded up to a multiple of 32. 0 keeps the worker default (832). Use 1280 for full-slide backdrops."
           },
           "height": {
             "type": "integer",
-            "description": "Pixel height, rounded up to a multiple of 32 (default 480). Use 736 for full-slide backdrops; 720 becomes 736 anyway."
+            "nullable": true,
+            "default": 0,
+            "description": "Pixel height, rounded up to a multiple of 32. 0 keeps the worker default (480). Use 736 for full-slide backdrops; 720 becomes 736 anyway."
           },
           "alpha": {
             "type": "boolean",
-            "description": "Key the chroma backdrop to a real alpha channel (icons, cutouts, overlays). Name the subject's own colours so the backdrop hue does not bleed into it.",
-            "default": false
+            "nullable": true,
+            "default": false,
+            "description": "Key the chroma backdrop to a real alpha channel (icons, cutouts, overlays). Name the subject's own colours so the backdrop hue does not bleed into it."
           },
           "seed": {
             "type": "integer",
-            "description": "Fix the seed to re-render a variant of an approved composition."
+            "nullable": true,
+            "default": -1,
+            "description": "Fix the seed to re-render a variant of an approved composition. -1 keeps the worker default."
           },
           "output": {
             "type": "string",

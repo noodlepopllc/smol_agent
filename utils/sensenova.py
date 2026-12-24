@@ -62,7 +62,7 @@ def main():
     parser.add_argument('-W', '--width', type=int, default=WIDTH)
     parser.add_argument('-H', '--height', type=int, default=HEIGHT)
     parser.add_argument('-E', '--seed', type=int, default=SEED)
-    parser.add_argument('-A', '--alpha', action='store_true', help='Cut the white backdrop to a real alpha channel (ask the prompt for the subject isolated on plain white)')
+    parser.add_argument('-A', '--alpha', action='store_true', help='Key the chroma backdrop to a real alpha channel (ask the prompt for the subject isolated on a solid flat #FF00FF magenta background)')
     args = parser.parse_args()
     prompt=args.prompt
     output=args.output

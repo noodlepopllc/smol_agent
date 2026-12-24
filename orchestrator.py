@@ -393,7 +393,7 @@ def _patched_session_init(self, *args, **kwargs):
 
 mcp.ClientSession.__init__ = _patched_session_init
 
-with ToolCollection.from_mcp(server, trust_remote_code=True) as tc:
+with ToolCollection.from_mcp(server, trust_remote_code=True, structured_output=False) as tc:
     media_producer = build_agent(
         library,
         agent_cls=ToolCallingAgent,
