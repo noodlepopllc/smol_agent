@@ -90,35 +90,45 @@ def _is_file_value(arg: str) -> bool:
     return bool(arg) and "=" not in arg and not arg.startswith(_PSEUDO_INPUT)
 
 
-def _route_ffmpeg_args(args: list[str]) -> list[str]:
-    """Point ffmpeg's file arguments at the artifact directory.
+def _classify_args(args: list[str]) -> list[str]:
+    """Label every argument: 'flag', 'value' (consumed by an option), 'input' (a file
+    consumed by an option) or 'file' (a positional path, so the last one is the output).
 
-    Options are consumed by name, because the argument that matters is often a bare
+    Options have to be consumed by name, because the argument that matters is often a bare
     filename like 'slide_07.mp4' with no separator to spot it by -- and 'libx264' or
-    'yuv420p' must never be touched.
+    'yuv420p' must never be mistaken for one.
     """
-    routed, i = [], 0
+    kinds, i = ["flag" if (a.startswith("-") and len(a) > 1) else "" for a in args], 0
     while i < len(args):
-        arg = args[i]
-        if arg.startswith("-") and len(arg) > 1:
-            routed.append(arg)
+        if kinds[i] == "flag":
             nxt = args[i + 1] if i + 1 < len(args) else None
-            if arg in _FILE_OPTIONS and nxt is not None:
-                routed.append(_artifact_arg(nxt, input_arg=True) if _is_file_value(nxt) else nxt)
-                i += 2
-                continue
-            if arg in _VALUE_OPTIONS and nxt is not None:
-                routed.append(nxt)
-                i += 2
-                continue
-            i += 1
+            if nxt is not None and args[i] in _FILE_OPTIONS:
+                kinds[i + 1] = "input"
+            elif nxt is not None and args[i] in _VALUE_OPTIONS:
+                kinds[i + 1] = "value"
+            i += 2 if kinds[i + 1] else 1
             continue
-
-        looks_like_file = _is_file_value(arg) and (
-            "/" in arg or "\\" in arg or Path(arg).suffix.lower() in _MEDIA_SUFFIX
+        kinds[i] = (
+            "file"
+            if _is_file_value(args[i]) and (
+                "/" in args[i] or "\\" in args[i] or Path(args[i]).suffix.lower() in _MEDIA_SUFFIX
+            )
+            else "value"
         )
-        routed.append(_artifact_arg(arg) if looks_like_file else arg)
         i += 1
+    return kinds
+
+
+def _route_ffmpeg_args(args: list[str]) -> list[str]:
+    """Point ffmpeg's file arguments at the artifact directory."""
+    routed = []
+    for arg, kind in zip(args, _classify_args(args)):
+        if kind == "input":
+            routed.append(_artifact_arg(arg, input_arg=True) if _is_file_value(arg) else arg)
+        elif kind == "file":
+            routed.append(_artifact_arg(arg))
+        else:
+            routed.append(arg)
     return routed
 
 
@@ -163,15 +173,14 @@ def _fix_filter_args(args: list[str]) -> list[str]:
     when the output container cannot hold one ('... _probe.wav' from a video input
     otherwise dies with 'Default encoder for format wav')."""
     font = _caption_font()
+    kinds = _classify_args(args)
     fixed = [
-        _FONTFILE_RE.sub(lambda m: f"fontfile={font}", a)
-        if i > 0 and args[i - 1] in _FILTER_OPTIONS
-        else a
-        for i, a in enumerate(args)
+        _FONTFILE_RE.sub(lambda m: f"fontfile={font}", a) if prev in _FILTER_OPTIONS else a
+        for a, prev in zip(args, ["", *args])
     ]
-    out = next((a for a in reversed(fixed) if _is_file_value(a) and Path(a).suffix.lower() in _AUDIO_ONLY_SUFFIX), None)
-    if out and "-vn" not in fixed and "-an" not in fixed:
-        fixed.insert(fixed.index(out), "-vn")
+    out = [i for i, kind in enumerate(kinds) if kind == "file"]
+    if out and Path(fixed[out[-1]]).suffix.lower() in _AUDIO_ONLY_SUFFIX and not {"-vn", "-an"} & set(args):
+        fixed.insert(out[-1], "-vn")  # a WAV cannot hold the video stream it would map
     return fixed
 
 
