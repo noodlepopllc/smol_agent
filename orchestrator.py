@@ -79,8 +79,6 @@ _VALUE_OPTIONS = {
     "-safe", "-movflags", "-loglevel", "-frames:v", "-loop", "-thread_count", "-tpad",
     "-apad", "-shortest_buf", "-sample_aspect_ratio", "-aspect", "-sn", "-dual_mono_mode",
 }
-_MEDIA_SUFFIX = {".mp4", ".mov", ".mkv", ".webm", ".wav", ".mp3", ".aac", ".png", ".jpg",
-                 ".jpeg", ".webp", ".bmp", ".gif", ".txt", ".srt"}
 _PSEUDO_INPUT = ("pipe:", "fd:", "http:", "https:", "rtmp:", "rtp:", "udp:", "tcp:", "concat:")
 
 
@@ -101,20 +99,17 @@ def _classify_args(args: list[str]) -> list[str]:
     kinds, i = ["flag" if (a.startswith("-") and len(a) > 1) else "" for a in args], 0
     while i < len(args):
         if kinds[i] == "flag":
-            nxt = args[i + 1] if i + 1 < len(args) else None
+            nxt, consumed = (args[i + 1] if i + 1 < len(args) else None), ""
             if nxt is not None and args[i] in _FILE_OPTIONS:
-                kinds[i + 1] = "input"
+                kinds[i + 1] = consumed = "input"
             elif nxt is not None and args[i] in _VALUE_OPTIONS:
-                kinds[i + 1] = "value"
-            i += 2 if kinds[i + 1] else 1
+                kinds[i + 1] = consumed = "value"
+            i += 2 if consumed else 1  # a bare flag like -shortest eats nothing
             continue
-        kinds[i] = (
-            "file"
-            if _is_file_value(args[i]) and (
-                "/" in args[i] or "\\" in args[i] or Path(args[i]).suffix.lower() in _MEDIA_SUFFIX
-            )
-            else "value"
-        )
+        # In ffmpeg's CLI a positional argument is always an output file, so anything left
+        # over that is not a descriptor ('pipe:1', 'x=y') is one. Listing extensions here is
+        # how '.m4a' ended up writing into the project root.
+        kinds[i] = "file" if _is_file_value(args[i]) and args[i] != "-" else "value"
         i += 1
     return kinds
 
