@@ -2,8 +2,9 @@ import os
 from pathlib import Path
 
 os.environ['DIFFSYNTH_DOWNLOAD_SOURCE'] = "HuggingFace"
-# DiffSynth defaults to ./models relative to the *current directory*. The pipeline runs from
-# the artifact dir, so pin the repo's model store or every run would re-download the weights.
+# DiffSynth defaults to ./models relative to the *current directory*, which changes with
+# whatever launched this worker. Pin it from __file__ instead of cwd: this file is
+# <repo>/utils/sensenova.py, so parent.parent/'models' is the repo's model store.
 os.environ.setdefault('DIFFSYNTH_MODEL_BASE_PATH', str(Path(__file__).resolve().parent.parent / "models"))
 #os.environ["DIFFSYNTH_SKIP_DOWNLOAD"] = "True"
 from diffsynth.pipelines.sensenova_u1_image import SenseNovaU1ImagePipeline, ModelConfig
