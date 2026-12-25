@@ -820,7 +820,12 @@ _sig = inspect.signature(_orig_session_init)
 def _patched_session_init(self, *args, **kwargs):
     bound = _sig.bind(self, *args, **kwargs)
     bound.apply_defaults()
-    bound.arguments["read_timeout_seconds"] = timedelta(seconds=300)
+    # The read deadline is absolute: progress notifications do not push it back. The media
+    # server serializes renders on its one GPU, so a queued call legitimately takes longer
+    # than one render -- keep that bound (see MAX_QUEUE / GPU_TIMEOUT_S in server.py) inside
+    # this timeout, otherwise a queue is indistinguishable from a hang and every call in the
+    # group dies together.
+    bound.arguments["read_timeout_seconds"] = timedelta(seconds=900)
     return _orig_session_init(*bound.args, **bound.kwargs)
 
 mcp.ClientSession.__init__ = _patched_session_init

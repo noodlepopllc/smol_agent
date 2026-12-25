@@ -33,6 +33,11 @@
   A `X | None` argument serializes to `anyOf` with no top-level `type`, smolagents' MCP bridge then relabels it
   `string`, and *every* call fails with `has type 'integer' but should be 'string'`. When calling any MCP tool,
   omit optional parameters; never send `""` as a placeholder for one.
+- **One `generate_media` Call At A Time:** make it the only tool call in its step — never two renders together, and
+  never alongside `text_to_speech` or anything else slow. The MCP server has no queue of its own and all renders share
+  one GPU: three renders issued together each stall and each blows the client's 300 s read timeout, which is how a
+  slide lost all three icons at once. The server now serializes them and rejects a call beyond a two-deep queue, so a
+  rejected call means simply: send it again on its own next step.
 
 # Lightning Talk Rules (20 x 15s Ignite Format)
 
@@ -60,8 +65,18 @@
 - **Art Assets For Charts (icons, images, backdrops):** Have `media_producer` build them under `assets/` FIRST and
   record them with `update_slide_card(n, '{"status":"assets_ready","assets_json":[...]}')`; `chart_artist` reads those
   exact paths from the card, so nothing has to be retyped into a prompt.
-  - Icons and cutouts: `alpha: true` plus `"isolated on a solid flat #FF00FF magenta background, uniform colour, no gradient"`. The worker measures that backdrop and turns it into a real alpha channel — magenta measured cleanest in testing (0.3% feathered edge, no spill in the kept pixels).
-  - **Name the subject's own colours.** Say "a white coffee cup icon with a dark outline", not just "a coffee cup icon on #00FF00": an unnamed subject inherits the backdrop's hue, which is how a green backdrop turned a coffee cup green. Keep the subject lighter than the plate it lands on — a black icon on a navy chart is invisible.
+  - Icons and cutouts: `alpha: true` plus `"isolated on a solid flat #FF00FF magenta background, uniform colour, no gradient"`.
+    The worker then cuts the outline in two passes: an edge-stopped colour key of the backdrop that touches the frame
+    border, and the `rembg` salience model (`isnet-general-use`) correcting the key wherever the model disagrees.
+    Against drawn ground truth the pair scores 0.95-0.99 IoU on flat icons, soft shadows and AI renders.
+  - **Why not either pass alone.** rembg on its own deletes sparse artwork — it kept 0.1% of a thin-line icon, because a
+    salience model sees strokes as background. A colour key on its own floods through any faint seam into artwork
+    painted in the key colour, and leaves a one-pixel halo. Together: the key supplies the precise outline (the model's
+    matte is too loose to cut a crisp edge), the model catches the backdrop the key cannot see — a prop sitting inside
+    its own protected ring — and the key's certainty stops the model from deleting thin strokes.
+  - **Name the subject's own colours.** Say "a white coffee cup icon with a dark outline", not just "a coffee cup icon":
+    an unnamed subject inherits the backdrop's hue, which is how a green backdrop once turned a coffee cup green. Keep
+    the subject lighter than the plate it lands on — a black icon on a navy chart is invisible.
   - Backdrops: `width: 1280, height: 736`. The pipeline rounds every dimension up to a multiple of 32 (asking 720 yields 736 anyway) and assembly crops to 16:9. One dark low-contrast image reused across a section.
   - Consistency: pass the earlier image via `references: [...]` to edit it or match its style instead of re-rolling a new look.
 

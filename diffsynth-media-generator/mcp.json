@@ -5,7 +5,7 @@
   "entry_point": "server.py",
   "commands": {
     "generate_media": {
-      "description": "Generate or edit a PNG with the SenseNova U1 image pipeline.",
+      "description": "Generate or edit a PNG with the SenseNova U1 image pipeline. One render at a time: make this the only tool call in its step, since renders share a single GPU and a call beyond the short queue is rejected.",
       "params": {
         "type": "object",
         "properties": {

@@ -1,6 +1,8 @@
 import asyncio
 import os
 import sys
+import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -17,6 +19,16 @@ LOG_FILE = SERVER_DIR / "diffsynth_worker.log"
 
 IMAGE_SCRIPT = UTILS_DIR / "sensenova.py"
 MAX_REFERENCES = 4
+
+# One GPU. A second render running beside the first does not double throughput, it halves
+# both until the client's read timeout kills every call in the group, so renders are issued
+# one at a time and the rest wait in a queue short enough that waiting is always cheaper
+# than the client's read timeout: GPU_TIMEOUT_S * (1 + MAX_QUEUE) = 840 s < 900 s there.
+GPU_TIMEOUT_S = int(os.environ.get("SMOL_GPU_TIMEOUT_S", 420))
+MAX_QUEUE = int(os.environ.get("SMOL_GPU_MAX_QUEUE", 1))
+KILL_NOTE = "killed after"  # shared by the worker log and the error, so tests can match it
+_GPU = asyncio.Semaphore(1)
+_waiting = 0
 
 mcp = FastMCP("diffsynth-media")
 
@@ -38,7 +50,40 @@ def _resolve_in_project(rel_or_abs_path: str, label: str) -> Path:
     raise ValueError(f"{label} not found inside the project: {rel_or_abs_path}")
 
 
+@asynccontextmanager
+async def _gpu_slot(ctx: Context, action: str):
+    """Let one render through at a time, and tell a waiting caller where it stands."""
+    global _waiting
+    queued = _GPU.locked()
+    if queued and _waiting >= MAX_QUEUE:
+        plural = "" if _waiting == 1 else "s"
+        raise RuntimeError(
+            f"{action} did not start: the GPU is busy and already has {_waiting} render{plural} waiting. "
+            "Issue one generate_media call per step, on its own, and retry this one once the others return."
+        )
+    if queued:
+        _waiting += 1
+    try:
+        if queued:
+            await ctx.report_progress(0, 1, f"Queued for the GPU ({_waiting} ahead)...")
+        await _GPU.acquire()
+    finally:
+        if queued:
+            _waiting -= 1
+    try:
+        yield
+    finally:
+        _GPU.release()
+
+
 async def _run_worker_async(
+    script_path: Path, prompt: str, output: str, ctx: Context, extra_args: list[str] | None = None
+) -> None:
+    async with _gpu_slot(ctx, f"Rendering {Path(output).name or output}"):
+        await _run_worker_process(script_path, prompt, output, ctx, extra_args)
+
+
+async def _run_worker_process(
     script_path: Path, prompt: str, output: str, ctx: Context, extra_args: list[str] | None = None
 ) -> None:
     if not script_path.is_file():
@@ -73,16 +118,27 @@ async def _run_worker_async(
             env=env,
         )
 
-        # Ping progress every 5s so the MCP client never hits a read timeout
-        elapsed = 0
+        # Ping progress every 5s so the client and dashboard can see the render is alive.
+        # Progress does not extend the client's read timeout: that deadline is absolute.
+        started = time.monotonic()
         while proc.returncode is None:
             try:
                 await asyncio.wait_for(proc.wait(), timeout=5.0)
             except asyncio.TimeoutError:
-                elapsed += 5
+                elapsed = int(time.monotonic() - started)
+                if elapsed > GPU_TIMEOUT_S:
+                    proc.kill()
+                    await proc.wait()
+                    log_f.write(f"\n=== END {script_path.name} | {KILL_NOTE} {elapsed}s "
+                                f"(limit {GPU_TIMEOUT_S}s) ===\n")
+                    log_f.flush()
+                    raise RuntimeError(
+                        f"{script_path.name} was {KILL_NOTE} {elapsed}s (limit {GPU_TIMEOUT_S}s; "
+                        "SMOL_GPU_TIMEOUT_S). Check the tail of the worker log above."
+                    )
                 await ctx.report_progress(
                     progress=elapsed,
-                    total=120,
+                    total=GPU_TIMEOUT_S,
                     message=f"Rendering {script_path.name} ({elapsed}s elapsed)...",
                 )
 
@@ -110,7 +166,7 @@ async def generate_media(
         description="Image description. Name any on-image wording in quotes (SenseNova renders short "
                     "headlines and labels well); keep the rest of the scene text-free. For an alpha asset "
                     "add 'isolated on a solid flat #FF00FF magenta background, uniform colour, no gradient' "
-                    "and state the subject's own colours so the backdrop hue does not tint it."
+                    "and name the subject's own colours, or it gets painted magenta."
     )],
     output: Annotated[str, Field(
         description="Output path without extension, saved as <output>.png (e.g. 'assets/bg_dark')."
@@ -129,8 +185,9 @@ async def generate_media(
         "full-slide backdrop -- 720 becomes 736 anyway and assembly crops to 16:9 either way.", 0
     )] = 0,
     alpha: Annotated[bool, _opt(
-        "Key the chroma backdrop to a real alpha channel (icons, cutouts, chart overlays). Name the "
-        "subject's own colours too, or the backdrop hue bleeds into it.", False
+        "Cut the backdrop out into a real alpha channel (icons, cutouts, chart overlays). Combines an "
+        "edge-aware colour key with the rembg salience model, so thin line art and magenta-painted "
+        "artwork both survive. Needs the flat magenta backdrop in the prompt.", False
     )] = False,
     seed: Annotated[int, _opt(
         "Fix the seed to re-render a variant of an approved composition. -1 keeps the worker default.", -1
@@ -141,6 +198,10 @@ async def generate_media(
     Text-to-image when 'references' is empty, image editing when it names existing
     files. Output is always a PNG; set alpha=True (with a magenta backdrop in the
     prompt) to get a transparent one.
+
+    One render at a time. There is a single GPU: calls issued beside another
+    generate_media, or beside any other slow tool call, queue, and a call beyond the
+    queue is rejected outright. Make this the only tool call in its step.
     """
     clean_output = str(Path(output).with_suffix(""))
     p = Path(clean_output)

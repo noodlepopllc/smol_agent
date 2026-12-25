@@ -6,6 +6,7 @@ import json
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -13,8 +14,6 @@ import urllib.request
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-import sys
-
 sys.path.insert(0, str(REPO))
 import kanban
 
@@ -125,25 +124,31 @@ if srv is None:
     check("php -S started", False, "could not bind a local port")
 else:
     proc, port = srv
+    # These checks name their board with ?db= rather than falling back to run/kanban.db: a
+    # dashboard test must not depend on somebody having started a run on this machine.
+    board = f"db={DB.as_posix()}"
     try:
-        status, ctype, body = http_get(f"http://127.0.0.1:{port}/")
+        status, ctype, body = http_get(f"http://127.0.0.1:{port}/?{board}")
         check("router page renders", status == 200 and "Lightning talk production" in body, f"{status} {body[:90]}")
         check("router page has no php error in the body", "Fatal" not in body and "Warning" not in body, body[:120])
         check("router page reloads itself", "http-equiv=\"refresh\"" in body)
-        status, ctype, body = http_get(f"http://127.0.0.1:{port}/?json=1")
+        status, ctype, body = http_get(f"http://127.0.0.1:{port}/?{board}&json=1")
         ok = False
         try:
             ok = json.loads(body)["total"] == 20
         except Exception as e:  # noqa: BLE001
             body = f"{e}: {body[:120]}"
         check("router json serves json", status == 200 and "application/json" in ctype and ok, f"{status} {ctype} {body[:90]}")
-        status, _, body = http_get(f"http://127.0.0.1:{port}/?db={DB.as_posix()}")
+        status, _, body = http_get(f"http://127.0.0.1:{port}/?{board}")
         check("router honours ?db=", status == 200 and "Lightning talk" in body, body[:90])
+        status, _, body = http_get(f"http://127.0.0.1:{port}/?json=1")
+        check("router with no ?db= resolves to the repo's own run/kanban.db",
+              status in (200, 503) and "kanban.db" in body, f"{status} {body[:90]}")
         status, _, body = http_get(f"http://127.0.0.1:{port}/?db=nope/kanban.db")
         check("router reports a missing board instead of another one",
               status == 503 and "no board at" in body, f"{status} {body[:90]}")
         started = time.time()
-        status, _, body = http_get(f"http://127.0.0.1:{port}/?watch=9")
+        status, _, body = http_get(f"http://127.0.0.1:{port}/?{board}&watch=9")
         check("watch reloads the page instead of blocking the request",
               status == 200 and time.time() - started < 3.0 and "refresh" in body,
               f"{time.time() - started:.1f}s {body[:80]}")
