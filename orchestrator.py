@@ -122,6 +122,59 @@ def _route_ffmpeg_args(args: list[str]) -> list[str]:
     return routed
 
 
+_CAPTION_FONT_NAME = "caption.ttf"
+_FONT_FALLBACKS = (
+    Path("C:/Windows/Fonts/arial.ttf"),
+    Path("C:/Windows/Fonts/tahoma.ttf"),
+)
+
+
+def _caption_font() -> str:
+    """The font drawtext should use, written so it needs no escaping in a filter graph.
+
+    A Windows path means 'C\\:' inside every recipe, and one wrong backslash turns into an
+    'Invalid argument' from the filter parser. Copying the font under the artifact dir lets
+    every recipe say fontfile=run/fonts/caption.ttf -- no colon, nothing to escape.
+    """
+    dest = ARTIFACT_ROOT / "fonts" / _CAPTION_FONT_NAME
+    if not dest.is_file():
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        src = next((f for f in _FONT_FALLBACKS if f.is_file()), None)
+        if src is None:
+            import matplotlib
+            src = Path(matplotlib.__file__).parent / "mpl-data" / "fonts" / "ttf" / "DejaVuSans.ttf"
+        if not src.is_file():
+            raise FileNotFoundError(f"No usable TrueType font found for drawtext captions: {src}")
+        shutil.copy2(src, dest)
+    if dest.is_relative_to(WORKSPACE):
+        return dest.relative_to(WORKSPACE).as_posix()
+    return str(dest).replace(":", "\\:")
+
+
+_FILTER_OPTIONS = ("-vf", "-af", "-filter:v", "-filter:a", "-filter", "-filter_complex")
+_FONTFILE_RE = re.compile(r"fontfile=(?:'((?:\\.|[^'])*)'|((?:\\.|[^'\s:,])*))")
+_AUDIO_ONLY_SUFFIX = {".wav", ".mp3", ".aac", ".m4a", ".ogg", ".flac", ".opus"}
+
+
+def _fix_filter_args(args: list[str]) -> list[str]:
+    """Make hand-written filter graphs survive the round trip through JSON.
+
+    Rewrites any fontfile to the escaping-free caption font, and drops the video stream
+    when the output container cannot hold one ('... _probe.wav' from a video input
+    otherwise dies with 'Default encoder for format wav')."""
+    font = _caption_font()
+    fixed = [
+        _FONTFILE_RE.sub(lambda m: f"fontfile={font}", a)
+        if i > 0 and args[i - 1] in _FILTER_OPTIONS
+        else a
+        for i, a in enumerate(args)
+    ]
+    out = next((a for a in reversed(fixed) if _is_file_value(a) and Path(a).suffix.lower() in _AUDIO_ONLY_SUFFIX), None)
+    if out and "-vn" not in fixed and "-an" not in fixed:
+        fixed.insert(fixed.index(out), "-vn")
+    return fixed
+
+
 def _artifact_arg(arg: str, input_arg: bool = False) -> str:
     """Turn an ffmpeg file argument into an absolute path. Needed because the process
     cwd stays at the project root: outputs always land in the artifact dir (otherwise an
@@ -140,15 +193,63 @@ def _artifact_arg(arg: str, input_arg: bool = False) -> str:
     return str(out)
 
 @tool
-def get_audio_duration(wav_path: str) -> float:
-    """Return the duration in seconds of a WAV audio file.
+def get_audio_duration(media_path: str) -> float:
+    """Return the duration in seconds of any audio or video file.
     Args:
-        wav_path: Path to the WAV file, relative to the artifact directory (e.g., 'slide_01.wav').
+        media_path: Path to a WAV or video file, relative to the artifact directory
+                    (e.g., 'slide_01.wav', 'slide_06_final.mp4').
     """
-    src = _read_art(wav_path)
+    src = _read_art(media_path)
     if not src.is_file():
-        raise FileNotFoundError(f"Audio file not found: {src}")
-    return float(sf.info(str(src)).duration)
+        raise FileNotFoundError(f"Media file not found: {src}")
+    if src.suffix.lower() in (".wav", ".flac", ".aiff"):
+        return float(sf.info(str(src)).duration)
+    # soundfile only reads PCM containers, but a slide's timing is just as often
+    # measured from the muxed MP4.
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "default=nw=1:nk=1", str(src)],
+        capture_output=True, text=True,
+    )
+    try:
+        return float(probe.stdout.strip())
+    except ValueError:
+        streams = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type",
+             "-of", "default=nw=1:nk=1", str(src)],
+            capture_output=True, text=True,
+        ).stdout.split()
+        raise ValueError(f"Could not read the duration of {src}. Streams: {streams or 'none'}")
+
+@tool
+def get_media_info(media_path: str) -> str:
+    """Report what a generated file actually is: size, duration and stream layout.
+    Code run inside the Matplotlib sandbox cannot touch the filesystem (no os, no pathlib,
+    no open), so that is how you check a file rather than guessing from its bytes.
+    Args:
+        media_path: Path relative to the artifact directory (e.g., 'slide_06_final.mp4').
+    """
+    src = _read_art(media_path)
+    if not src.is_file():
+        return json.dumps({"exists": False, "path": str(src.relative_to(WORKSPACE))})
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries",
+         "format=duration:stream=index,codec_name,codec_type,width,height,r_frame_rate,sample_rate,channels,nb_frames",
+         "-of", "json", str(src)],
+        capture_output=True, text=True,
+    )
+    try:
+        info = json.loads(probe.stdout)
+    except json.JSONDecodeError:
+        raise ValueError(f"ffprobe could not read {src}:\n{probe.stderr[-400:]}")
+    fmt = info.get("format", {})
+    return json.dumps({
+        "exists": True,
+        "path": str(src.relative_to(WORKSPACE)),
+        "bytes": src.stat().st_size,
+        "duration": float(fmt["duration"]) if fmt.get("duration") else None,
+        "streams": info.get("streams", []),
+    })
 
 _WHISPER = None
 SLIDE_WINDOW_S = 15.0
@@ -269,7 +370,7 @@ def run_ffmpeg(args_json: str) -> str:
     if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
         raise ValueError("args_json must be a JSON list of strings")
 
-    args = _route_ffmpeg_args(args)
+    args = _fix_filter_args(_route_ffmpeg_args(args))
 
     proc = subprocess.run(
         ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *args],
@@ -605,7 +706,7 @@ chart_artist = build_agent(
         "chart text (including the narration caption) itself."
     ),
     model=model,
-    tools=[],
+    tools=[get_media_info],
     additional_authorized_imports=["math", "numpy", "matplotlib", "matplotlib.*", "PIL", "PIL.*", "json", "textwrap"],
     executor_kwargs={"timeout_seconds": 300},
     max_steps=6,
@@ -647,7 +748,7 @@ with ToolCollection.from_mcp(server, trust_remote_code=True, structured_output=F
             "run_ffmpeg, and visually QA's its output with inspect_image/inspect_video."
         ),
         model=model,
-        tools=[*tc.tools, text_to_speech, get_audio_duration, get_speech_timing, write_workspace_file,
+        tools=[*tc.tools, text_to_speech, get_audio_duration, get_media_info, get_speech_timing, write_workspace_file,
                run_ffmpeg, inspect_image, inspect_video],
         max_steps=60,
     )

@@ -11,6 +11,9 @@
   `run/slide_03.wav`, and a `savefig`/`anim.save` in a chart script needs the `run/` prefix because that sandbox is
   not path-rewritten. Never `../`, and never an absolute path outside the project. Wiping a production means
   deleting one folder, and the project root keeps only code, `skills/`, and `research_notes.md`.
+- **Chart Sandbox Has No Filesystem:** the code `chart_artist` runs has no `open()`, no `os`, no `pathlib` — those raise
+  `InterpreterError`, and no retry or workaround helps. Never tell it to check a file's size or existence in code; give
+  it the facts with `get_media_info(path)` in the prompt, or ask it to `try/except` around `imread` for optional art.
 - **MCP Tool Parameters:** every parameter must carry a top-level JSON `type`, and optional ones must also set
   `"nullable": true` — in a FastMCP server that means
   `Annotated[int, Field(default=0, json_schema_extra={"nullable": True})] = 0`, never `width: int | None = None`.
