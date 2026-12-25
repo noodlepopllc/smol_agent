@@ -51,7 +51,12 @@ Watch a run from another terminal:
 bash
 php dashboard/kanban_poll.php                 # stage table + latest events
 php dashboard/kanban_poll.php --watch=2       # refresh until the deck is done
-php dashboard/kanban_poll.php --json          # for a web status page
+php dashboard/kanban_poll.php --json          # one snapshot as JSON
+php -S localhost:9000 dashboard/kanban_poll.php   # then browse to it: live page, no CLI needed
 Use code with caution.
+
+In the browser the same options are query parameters: `/?json=1`, `/?events=200`, and
+`/?db=smoking_vs_vaping/kanban.db` for a board in another artifact directory (`--db=PATH` in a
+terminal). Both forms open the database read-only, so watching a run cannot block or repair it.
 
 The board is plain SQLite, so any tool works: sqlite3 run/kanban.db "SELECT slide_num, status FROM slides ORDER BY slide_num".

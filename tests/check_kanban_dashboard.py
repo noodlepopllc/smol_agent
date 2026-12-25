@@ -4,9 +4,12 @@ Run: uv run python tests/check_kanban_dashboard.py
 """
 import json
 import shutil
+import socket
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -36,6 +39,35 @@ def check(label, cond, extra=""):
 
 def php(*args):
     return subprocess.run([PHP, str(SCRIPT), *args], capture_output=True, text=True, cwd=str(REPO))
+
+
+def http_get(url):
+    """(status, content-type, body) -- an HTTP error still has a body worth checking."""
+    try:
+        with urllib.request.urlopen(url, timeout=10) as resp:
+            return resp.status, resp.headers.get("Content-Type", ""), resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers.get("Content-Type", ""), e.read().decode("utf-8", "replace")
+
+
+def serve():
+    """Start the board as a php -S router, exactly as a person watching a run would."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    proc = subprocess.Popen([PHP, "-S", f"127.0.0.1:{port}", str(SCRIPT)], cwd=str(REPO),
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                            encoding="utf-8", errors="replace")
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), 0.25):
+                return proc, port
+        except OSError:
+            if proc.poll() is not None:
+                return None
+            time.sleep(0.1)
+    return None
 
 
 syntax = subprocess.run([PHP, "-l", str(SCRIPT)], capture_output=True, text=True)
@@ -84,6 +116,42 @@ check("json poll exposes cues/assets", "cues_json" in data["slides"][0] and "ass
 missing = php("--db=run/nope/kanban.db")
 check("missing board is a clean error", missing.returncode == 2 and "no board at" in missing.stderr,
       missing.stderr.strip()[:90])
+
+# --- router mode: `php -S localhost:9000 dashboard/kanban_poll.php`, how the board is watched
+# from a browser. There is no command line in that SAPI: argc/argv are unset, getopt() returns
+# false, STDERR is undefined -- so every CLI assumption here shows up as a fatal in the browser.
+srv = serve()
+if srv is None:
+    check("php -S started", False, "could not bind a local port")
+else:
+    proc, port = srv
+    try:
+        status, ctype, body = http_get(f"http://127.0.0.1:{port}/")
+        check("router page renders", status == 200 and "Lightning talk production" in body, f"{status} {body[:90]}")
+        check("router page has no php error in the body", "Fatal" not in body and "Warning" not in body, body[:120])
+        check("router page reloads itself", "http-equiv=\"refresh\"" in body)
+        status, ctype, body = http_get(f"http://127.0.0.1:{port}/?json=1")
+        ok = False
+        try:
+            ok = json.loads(body)["total"] == 20
+        except Exception as e:  # noqa: BLE001
+            body = f"{e}: {body[:120]}"
+        check("router json serves json", status == 200 and "application/json" in ctype and ok, f"{status} {ctype} {body[:90]}")
+        status, _, body = http_get(f"http://127.0.0.1:{port}/?db={DB.as_posix()}")
+        check("router honours ?db=", status == 200 and "Lightning talk" in body, body[:90])
+        status, _, body = http_get(f"http://127.0.0.1:{port}/?db=nope/kanban.db")
+        check("router reports a missing board instead of another one",
+              status == 503 and "no board at" in body, f"{status} {body[:90]}")
+        started = time.time()
+        status, _, body = http_get(f"http://127.0.0.1:{port}/?watch=9")
+        check("watch reloads the page instead of blocking the request",
+              status == 200 and time.time() - started < 3.0 and "refresh" in body,
+              f"{time.time() - started:.1f}s {body[:80]}")
+    finally:
+        proc.terminate()
+        server_log = proc.communicate(timeout=10)[1] or ""  # php -S logs to stderr
+    check("router server logged no fatal", "Fatal error" not in server_log and "Uncaught" not in server_log,
+          next((l for l in server_log.splitlines() if "error" in l.lower()), "")[:160])
 
 # the acceptance case: poll repeatedly while agents write
 errors = []
