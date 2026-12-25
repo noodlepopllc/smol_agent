@@ -13,6 +13,7 @@ from smolagents import (
     MessageRole
 )
 from skills import SkillLibrary, build_agent
+import kanban
 
 import io
 import json
@@ -46,11 +47,18 @@ def _resolve_ws(rel_path: str) -> Path:
     return p
 
 
+_ARTIFACT_PREFIX = (
+    tuple(ARTIFACT_ROOT.relative_to(WORKSPACE).parts) if ARTIFACT_ROOT.is_relative_to(WORKSPACE) else ()
+)
+
+
 def _resolve_art(rel_path: str) -> Path:
     """Where a generated file goes: always inside the artifact directory."""
     p = Path(str(rel_path))
-    if not p.is_absolute() and ARTIFACT_DIR != "." and p.parts[:1] == (ARTIFACT_DIR,):
-        p = Path(*p.parts[1:])  # already artifact-relative; don't double the prefix
+    # 'run/slide_03.wav' and 'slide_03.wav' are the same file: don't double the prefix. Match
+    # the whole path from the repo root, so a nested SMOL_ARTIFACT_DIR is stripped too.
+    if not p.is_absolute() and _ARTIFACT_PREFIX and p.parts[: len(_ARTIFACT_PREFIX)] == _ARTIFACT_PREFIX:
+        p = Path(*p.parts[len(_ARTIFACT_PREFIX) :])
     p = p.resolve() if p.is_absolute() else (ARTIFACT_ROOT / p).resolve()
     if not p.is_relative_to(ARTIFACT_ROOT):
         raise ValueError(
@@ -433,113 +441,190 @@ model = QwenSafeServerModel(
     },
 )
 
-MANIFEST_PATH = ARTIFACT_ROOT / "deck_manifest.json"
+# Production state lives in one SQLite board that all three agents read and write, so a
+# slide's progress is visible the moment a sub-agent makes it -- and a dashboard can poll it
+# without ever seeing a half-written file. See kanban.py.
+KANBAN_PATH = ARTIFACT_ROOT / "kanban.db"
+LEGACY_MANIFEST = ARTIFACT_ROOT / "deck_manifest.json"
+board = kanban.Board(KANBAN_PATH)
+
+# A run started before the board existed has its plan in deck_manifest.json: pull it in once,
+# then retire the file so nothing can read a stale copy of live state.
+if board.import_manifest(LEGACY_MANIFEST):
+    shutil.move(str(LEGACY_MANIFEST), str(LEGACY_MANIFEST.with_name("deck_manifest.legacy.json")))
 
 
-def _write_manifest(slides: list) -> None:
-    """Write the manifest, keeping the copy beside it first: it holds the only record of
-    the deck plan (titles, narration, per-slide state), so no single bad write should be
-    able to end a production."""
-    if MANIFEST_PATH.is_file():
-        shutil.copy2(MANIFEST_PATH, MANIFEST_PATH.with_name("deck_manifest.prev.json"))
-    MANIFEST_PATH.write_text(json.dumps(slides, indent=2), encoding="utf-8")
+def _settle_artifact(path: str) -> str:
+    """The path as it belongs on the board: relative to the artifact dir, and moved there if
+    it ended up loose in the project root."""
+    path = str(path or "").strip()
+    if not path:
+        return ""
+    target = _resolve_art(path)
+    if target.exists():
+        return target.relative_to(ARTIFACT_ROOT).as_posix()
+    # Not where it belongs, so look where a stray write actually lands: the project root,
+    # under either the given path or just its basename ('run/slide_07.mp4' -> '<root>/slide_07.mp4').
+    for guess in (path, Path(path).name):
+        stray = _resolve_ws(guess)
+        if stray.is_file():
+            home = _resolve_art(str(stray.relative_to(WORKSPACE)))
+            home.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(stray), str(home))
+            return home.relative_to(ARTIFACT_ROOT).as_posix()
+    return target.relative_to(ARTIFACT_ROOT).as_posix()
+
+
+def _artifact_state(slide: dict) -> dict:
+    """What the board claims exists for a slide, checked against the disk: lets an agent
+    resume a half-finished slide instead of re-rendering work already done."""
+    assets = slide["assets_json"]
+    return {
+        "audio_present": bool(slide["audio_file"]) and _read_art(slide["audio_file"]).is_file(),
+        "video_present": bool(slide["video_file"]) and _read_art(slide["video_file"]).is_file(),
+        "assets_present": sum(1 for a in assets if _read_art(str(a.get("path", "")) if isinstance(a, dict) else a).is_file()),
+        "assets_total": len(assets),
+        "cues": bool(slide["cues_json"]),
+    }
+
+
+def _resume_hint(slide: dict, state: dict) -> str:
+    if not state["audio_present"]:
+        return "no narration yet: text_to_speech, then get_speech_timing and record audio_file/cues_json"
+    if slide["visual_type"] in ("chart", "bullets") and not state["assets_present"]:
+        return "narration is ready; build chart art in assets/ first if the slide needs any"
+    if not state["video_present"]:
+        return "narration is ready; render the visual and record video_file"
+    if slide["status"] != "done":
+        return "visual and audio exist: run visual QA, then qa_review or mark_slide_done"
+    return "complete"
+
 
 @tool
 def save_deck_plan(plan_json: str) -> str:
-    """Save or resume the ordered 20-slide production plan in deck_manifest.json.
-    Preserves slides marked 'done' and re-queues any 'pending' or 'rejected' slides.
+    """Save or resume the ordered 20-slide production plan on the kanban board.
+    Slides already 'done' keep their recorded media and narration; a 'rejected' slide stays
+    queued with its feedback; a half-built slide keeps the stage it reached.
     Args:
         plan_json: JSON list of 20 slide objects, each with keys:
                    'slide' (1..20), 'title', 'visual_type' ('chart'|'image'|'bullets'),
-                   'narration', and 'status'. Image slides also take 'on_image_text':
-                   the 2-6 words from the narration the art must display.
+                   'narration', and 'status' ('todo' or 'rejected'). Image slides also take
+                   'on_image_text': the 2-6 words from the narration the art must display.
     """
     slides = json.loads(plan_json)
     if len(slides) != 20:
         raise ValueError(f"Expected 20 slides, got {len(slides)}")
+    board.upsert_plan(slides)
+    return (f"Plan saved to the kanban board at {KANBAN_PATH.name}. "
+            f"Slides to process in order: {json.dumps(board.remaining())}")
 
-    existing = {}
-    if MANIFEST_PATH.exists():
-        for s in json.loads(MANIFEST_PATH.read_text(encoding="utf-8")):
-            existing[int(s["slide"])] = s
-
-    for s in slides:
-        num = int(s["slide"])
-        prev = existing.get(num)
-        if prev and prev.get("status") == "done":
-            s.update(prev)
-        elif prev and prev.get("status") == "rejected":
-            s["status"] = "rejected"
-            if prev.get("feedback"):
-                s["feedback"] = prev["feedback"]
-        else:
-            s.setdefault("status", "pending")
-
-    _write_manifest(slides)
-    todo = [
-        {"slide": s["slide"], "status": s["status"], "feedback": s.get("feedback", "")}
-        for s in slides
-        if s.get("status") != "done"
-    ]
-    return f"Manifest updated. Slides to process in order: {json.dumps(todo)}"
 
 @tool
-def get_pending_slides() -> str:
-    """Read deck_manifest.json and return all slides whose status is 'pending' or 'rejected' (including any user feedback)."""
-    if not MANIFEST_PATH.exists():
-        return "No deck_manifest.json found yet. Read research_notes.md and call save_deck_plan first."
-    slides = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    slides.sort(key=lambda s: int(s["slide"]))
-    todo = [s for s in slides if s.get("status") != "done"]
-    if not todo:
-        return "All 20 slides are marked 'done'. Ready for final assembly."
-    return json.dumps(todo, indent=2)
+def list_board(status: str = "") -> str:
+    """Compact live view of the board -- statuses, who has each slide, and whether its audio,
+    video and assets are on disk. No narrations or cue maps, so it is cheap to call often.
+    Args:
+        status: Optional stage to filter by, e.g. 'todo', 'rendered' or 'rejected'.
+    """
+    rows = board.rows(status=status or None)
+    if not rows:
+        return (f"No slides with status '{status}'. Board totals: {json.dumps(board.counts())}"
+                if status else "All 20 slides are marked 'done'. Ready for final assembly.")
+    return json.dumps({"counts": board.counts(), "slides": rows}, indent=None)
+
+
+@tool
+def get_slide_card(slide_num: int) -> str:
+    """Everything one slide needs: its exact narration and on-image wording, the Whisper cue
+    times, the approved asset paths, plus which of those files are really on disk. Read this
+    instead of repeating a slide's details from memory or from an earlier conversation.
+    Args:
+        slide_num: Slide number (1 to 20).
+    """
+    slide = board.get(int(slide_num))
+    if slide is None:
+        raise ValueError(f"Slide {slide_num} is not on the board. The manager must call save_deck_plan first.")
+    state = _artifact_state(slide)
+    missing = [k for k, present in (("audio_file", state["audio_present"]),
+                                    ("video_file", state["video_present"]),
+                                    ("cues_json", state["cues"]),
+                                    ("assets", state["assets_present"] == state["assets_total"] and state["assets_total"] > 0))
+               if not present]
+    return json.dumps({**slide, "artifacts": state, "missing": missing,
+                       "resume_hint": _resume_hint(slide, state)})
+
+
+@tool
+def update_slide_card(slide_num: int, fields_json: str = "{}", agent: str = "",
+                      event_type: str = "", message: str = "") -> str:
+    """Record progress on a slide so the board, the dashboard and the other agents see it.
+    Log to the board as each stage finishes rather than waiting until the slide is finished.
+    Args:
+        slide_num: Slide number (1 to 20), or 0 for a run-level event.
+        fields_json: JSON object of the columns that changed. Allowed keys: 'status'
+            ('todo'|'assets_ready'|'audio_ready'|'rendered'|'qa_review'|'done'|'rejected'),
+            'assigned_to', 'audio_file', 'video_file', 'cues_json' (phrase -> seconds),
+            'assets_json' ([{'name','path','kind'}]), 'qa_notes', 'feedback', 'title',
+            'narration', 'on_image_text'. Paths are stored relative to the artifact dir.
+        agent: Who is writing, e.g. 'media_producer' or 'chart_artist'.
+        event_type: Short log label, e.g. 'stage', 'asset', 'qa_pass', 'qa_fail', 'retry'.
+        message: One line for the dashboard about what just happened.
+    """
+    fields = json.loads(fields_json or "{}")
+    if not isinstance(fields, dict):
+        raise ValueError("fields_json must be a JSON object, e.g. '{\"status\": \"audio_ready\"}'.")
+    if int(slide_num) == 0:  # run-level note: the stitch, a restart, a deck-wide decision
+        board.log(None, agent, event_type, message)
+        return "Run-level event logged."
+    for key in ("audio_file", "video_file"):
+        if key in fields:
+            fields[key] = _settle_artifact(fields[key])
+    if "assets_json" in fields:
+        assets = fields["assets_json"]
+        if isinstance(assets, str):
+            assets = json.loads(assets)
+        fields["assets_json"] = [
+            {**a, "path": _settle_artifact(a.get("path", ""))} if isinstance(a, dict)
+            else {"path": _settle_artifact(a)}
+            for a in assets
+        ]
+    result = board.update(int(slide_num), fields, agent=agent, event_type=event_type, message=message)
+    card = board.get(int(slide_num))
+    return json.dumps({
+        "slide_num": card["slide_num"],
+        "status": card["status"],
+        "updated": sorted(result["changed"]),
+        "remaining": len(board.remaining()),
+        "artifacts": _artifact_state(card),
+    })
 
 
 @tool
 def mark_slide_done(slide_num: int, video_file: str, audio_file: str) -> str:
-    """Record completed visual and audio files for a slide in deck_manifest.json and show remaining pending/rejected slides.
+    """Record a slide's finished visual and audio on the kanban board and show what is left.
+    Only call this after visual QA has actually passed.
     Args:
         slide_num: Slide number (1 to 20).
         video_file: Path to the finished slide MP4 (e.g., 'slide_01.mp4').
         audio_file: Path to the slide narration WAV (e.g., 'slide_01.wav').
     """
-    def settle(path: str) -> str:
-        """The path as recorded in the manifest, relative to the artifact dir. If the file
-        ended up in the project root instead, move it into the artifact dir first."""
-        target = _resolve_art(path)
-        source = target
-        if not source.exists():
-            # Look in the places a stray write actually lands: the root, under either the
-            # given path or just its basename ('run/slide_07.mp4' -> '<root>/slide_07.mp4').
-            for guess in (str(path), Path(str(path)).name):
-                candidate = _resolve_ws(guess)
-                if candidate.exists():
-                    source = candidate
-                    break
-        if source.exists() and source != target:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(source), str(target))
-        return target.relative_to(ARTIFACT_ROOT).as_posix() if target.is_relative_to(ARTIFACT_ROOT) else str(target)
-
-    slides = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    found = False
-    for s in slides:
-        if int(s["slide"]) == int(slide_num):
-            s["status"] = "done"
-            s["video_file"] = settle(video_file)
-            s["audio_file"] = settle(audio_file)
-            s.pop("feedback", None)
-            found = True
-    if not found:
-        raise ValueError(f"Slide {slide_num} not found in deck_manifest.json")
-    _write_manifest(slides)
-    remaining = [
-        {"slide": s["slide"], "status": s["status"], "feedback": s.get("feedback", "")}
-        for s in slides
-        if s.get("status") != "done"
-    ]
-    return f"Slide {slide_num} marked done. Remaining slides: {json.dumps(remaining)}"
+    before = board.get(int(slide_num))
+    if before is None:
+        raise ValueError(f"Slide {slide_num} is not on the board. Call save_deck_plan first.")
+    board.update(
+        int(slide_num),
+        {"status": "done", "video_file": _settle_artifact(video_file),
+         "audio_file": _settle_artifact(audio_file), "feedback": ""},
+        agent="manager", event_type="done", message="slide accepted",
+    )
+    state = _artifact_state(board.get(int(slide_num)))
+    warn = ""
+    if before["status"] in ("todo", "assets_ready", "audio_ready"):
+        warn = (f" WARNING: nothing was ever recorded at 'rendered' or 'qa_review' for slide "
+               f"{slide_num}, so no visual QA pass was logged.")
+    if not (state["video_present"] and state["audio_present"]):
+        warn += f" WARNING: recorded files are missing on disk: {json.dumps(state)}."
+    return f"Slide {slide_num} marked done. Remaining slides in order: {json.dumps(board.remaining())}.{warn}"
 
 @tool
 def read_research(file_path: str) -> str:
@@ -706,11 +791,13 @@ chart_artist = build_agent(
     name="chart_artist",
     description=(
         "Writes and runs Matplotlib animations (1280x720, 16fps) for data charts and animated bullet "
-        "slides, compositing any PNG icons/illustrations/backdrops named in the prompt and drawing all "
-        "chart text (including the narration caption) itself."
+        "slides, compositing the PNG icons/illustrations/backdrops on the slide's kanban card and drawing "
+        "all chart text (including the narration caption) itself. Start with get_slide_card(slide_num) for "
+        "the exact narration line, cue times and approved asset paths -- never from memory -- and finish "
+        "with update_slide_card recording video_file and status 'rendered'."
     ),
     model=model,
-    tools=[get_media_info],
+    tools=[get_slide_card, update_slide_card, get_media_info],
     additional_authorized_imports=["math", "numpy", "matplotlib", "matplotlib.*", "PIL", "PIL.*", "json", "textwrap"],
     executor_kwargs={"timeout_seconds": 300},
     max_steps=6,
@@ -749,18 +836,22 @@ with ToolCollection.from_mcp(server, trust_remote_code=True, structured_output=F
             "approved look), synthesizes narration via text_to_speech and times it with "
             "get_speech_timing (word-level cue times; never stretch or re-take audio), runs FFmpeg recipes "
             "(Ken Burns motion, muxing, stitching) from the 'ffmpeg-video-assembly' skill using "
-            "run_ffmpeg, and visually QA's its output with inspect_image/inspect_video."
+            "run_ffmpeg, and visually QA's its output with inspect_image/inspect_video. Work from the "
+            "slide's kanban card: get_slide_card(slide_num) first (it says what is already on disk, so "
+            "finished audio and art are never re-rendered) and update_slide_card after every stage -- "
+            "assets_ready, audio_ready with cues, rendered, qa_review with notes."
         ),
         model=model,
         tools=[*tc.tools, text_to_speech, get_audio_duration, get_media_info, get_speech_timing, write_workspace_file,
-               run_ffmpeg, inspect_image, inspect_video],
+               run_ffmpeg, inspect_image, inspect_video, get_slide_card, update_slide_card],
         max_steps=60,
     )
 
     # --- 4. Top-Level Manager Agent ---
     manager = ToolCallingAgent(
         model=model,
-        tools=[read_research, save_deck_plan, mark_slide_done, inspect_image, inspect_video],
+        tools=[read_research, save_deck_plan, list_board, get_slide_card, update_slide_card,
+               mark_slide_done, inspect_image, inspect_video],
         managed_agents=[chart_artist, media_producer],
         max_steps=75,
         verbosity_level=2,

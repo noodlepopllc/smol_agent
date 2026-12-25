@@ -5,12 +5,25 @@
 - Check existing tools, skills, and workspace files before creating new files.
 - Prefer calling existing tools and skills over writing custom scripts from scratch.
 - **Artifact Directory (`run/`):** every file the pipeline generates — `slide_XX.mp4`, `slide_XX.wav`, `assets/...`,
-  the mux scratch folder, `deck_manifest.json`, and the finished `lightning_talk.mp4` — lives under `run/`
+  the mux scratch folder, `kanban.db`, and the finished `lightning_talk.mp4` — lives under `run/`
   (auto-created; override with `SMOL_ARTIFACT_DIR`). The working directory stays the **project root**; only output
   paths are redirected. So write `slide_03.wav` or `run/slide_03.wav` — the tools treat both as
   `run/slide_03.wav`, and a `savefig`/`anim.save` in a chart script needs the `run/` prefix because that sandbox is
   not path-rewritten. Never `../`, and never an absolute path outside the project. Wiping a production means
   deleting one folder, and the project root keeps only code, `skills/`, and `research_notes.md`.
+- **Kanban Board Is The Only State (`run/kanban.db`):** all three agents share one SQLite board; there is no
+  `deck_manifest.json` any more. Every slide moves `todo → assets_ready → audio_ready → rendered → qa_review → done`
+  (or `rejected`, which carries the reviewer's `feedback`).
+  - `get_slide_card(slide_num)` is how any agent learns what a slide is: exact `narration`, `on_image_text`,
+    `cues_json`, approved `assets_json` — plus `artifacts`/`missing`, which say what is already on disk. Call it before
+    generating anything: if `audio_present` is true the WAV exists, so re-synthesising it is wasted GPU time.
+  - `update_slide_card(slide_num, fields_json, agent, event_type, message)` records each stage the moment it finishes,
+    so a dashboard shows live progress and an interrupted run resumes at the right stage. Write it, do not narrate it.
+  - Delegate by **slide number and a one-line brief**, not by copying state: the sub-agent reads the card itself.
+    Copying narration or cue JSON into a prompt is how wording and timings get misquoted.
+  - `list_board()` is the cheap overview (statuses, owner, which files exist — no narrations). `events` is the
+    append-only log for the dashboard and for post-mortems; agents write to it and never read it back, so verbose
+    history never enters a context window. Watch it from outside with `php dashboard/kanban_poll.php --watch=2`.
 - **Chart Sandbox Has No Filesystem:** the code `chart_artist` runs has no `open()`, no `os`, no `pathlib` — those raise
   `InterpreterError`, and no retry or workaround helps. Never tell it to check a file's size or existence in code; give
   it the facts with `get_media_info(path)` in the prompt, or ask it to `try/except` around `imread` for optional art.
@@ -40,8 +53,13 @@
 - **Visual QA Before Anything Is Marked Done:** Do not trust a prompt — look at the pixels with the same model that renders the deck.
   - Every generated still: `inspect_image(path, 'Quote verbatim any text visible in the image.')`, then compare the quote to `on_image_text`. Wrong, garbled, or extra letters means regenerate before it is ever composited. For a chart backdrop also ask whether it is dark and low-contrast enough for white text.
   - Every `slide_XX.mp4`: `inspect_video(path, 'Is the title bar legible in every frame? Does the picture zoom or is it frozen? Quote any text you read.', 4)` — 4 frames is enough for a 15s slide, 8 only for a stitch check.
-  - A slide with a `rejected` status must be re-inspected before `mark_slide_done`.
-- **Art Assets For Charts (icons, images, backdrops):** Have `media_producer` build them under `assets/` FIRST, then pass those paths to `chart_artist` in the delegation prompt.
+  - A slide with a `rejected` status must be re-inspected before `mark_slide_done`. Record what you saw on the card:
+    `update_slide_card(n, '{"status":"qa_review","qa_notes":"caption legible, zoom smooth"}')` when it passes, or
+    `update_slide_card(n, '{"status":"rejected","feedback":"cup invisible on navy"}')` when it does not — the feedback
+    is what the next attempt reads, and `mark_slide_done` warns if nothing was ever recorded at `qa_review`.
+- **Art Assets For Charts (icons, images, backdrops):** Have `media_producer` build them under `assets/` FIRST and
+  record them with `update_slide_card(n, '{"status":"assets_ready","assets_json":[...]}')`; `chart_artist` reads those
+  exact paths from the card, so nothing has to be retyped into a prompt.
   - Icons and cutouts: `alpha: true` plus `"isolated on a solid flat #FF00FF magenta background, uniform colour, no gradient"`. The worker measures that backdrop and turns it into a real alpha channel — magenta measured cleanest in testing (0.3% feathered edge, no spill in the kept pixels).
   - **Name the subject's own colours.** Say "a white coffee cup icon with a dark outline", not just "a coffee cup icon on #00FF00": an unnamed subject inherits the backdrop's hue, which is how a green backdrop turned a coffee cup green. Keep the subject lighter than the plate it lands on — a black icon on a navy chart is invisible.
   - Backdrops: `width: 1280, height: 736`. The pipeline rounds every dimension up to a multiple of 32 (asking 720 yields 736 anyway) and assembly crops to 16:9. One dark low-contrast image reused across a section.
@@ -49,13 +67,26 @@
 
 # Execution Workflow (Follow Strictly in Order)
 
-1. **Read & Plan First:** Call `read_research("research_notes.md")`, then immediately call `save_deck_plan(...)` with all 20 slides (1 through 20) before generating ANY audio, charts, or images. Give every `image` slide an `on_image_text` field: the 2-6 words from its narration that the art must display.
-2. **Process Strictly 1 -> 20:** Work through slides 1 to 20 in exact numerical order (`slide_01` .. `slide_20`). Never skip ahead.
-   - For `chart` or `bullets` slides (Slides 1, 2, 3, 4, 5, 6, 9, 10, 11, 14, 15, 16, 20): if the slide needs an icon, illustration, or backdrop, delegate to `media_producer` first to render them into `assets/`, then delegate to `chart_artist` with the narration, the verified figures, and those asset paths to render `slide_XX.mp4` (15.0s, 1280x720). Otherwise delegate straight to `chart_artist`.
-   - For `image` slides (Slides 7, 8, 12, 13, 17, 18, 19): delegate to `media_producer` with the slide's full narration and title, and require the image to show the narration phrase in-scene, to apply Ken Burns motion into `slide_XX.mp4` (15.0s), and to synthesize `slide_XX.wav`.
-   - Synthesize `slide_XX.wav` (28-32 words) for every slide, then call `get_speech_timing("slide_XX.wav")` once:
-     if `fits_window` is true the audio is final — rewrite shorter and re-synthesize only if it is false. Pass the
-     `cues` it returns on to whoever animates the slide, and never edit that WAV with FFmpeg afterwards
-     (`slide_03.wav` came out at 44.1kHz with a different script because of hand-made audio takes).
-     Call `mark_slide_done(slide_num, ...)` immediately after each slide completes.
-3. **Final Stitch:** Only after `mark_slide_done` reports `Remaining slides in order: []`, assemble `slide_01`..`slide_20` into `lightning_talk.mp4`.
+1. **Read & Plan First:** Call `list_board()` — a board with rows already in it means this run is resuming, so do not
+   re-plan over finished work. Then `read_research("research_notes.md")` and call `save_deck_plan(...)` with all 20
+   slides (1 through 20) before generating ANY audio, charts, or images. Give every `image` slide an `on_image_text`
+   field: the 2-6 words from its narration that the art must display. `save_deck_plan` keeps finished slides as they
+   are, re-queues `rejected` ones with their feedback, and leaves a half-built slide at the stage it reached.
+2. **Process Strictly 1 -> 20:** Work through slides 1 to 20 in exact numerical order (`slide_01` .. `slide_20`),
+   checking `list_board()` rather than your own memory of what is finished. Never skip ahead.
+   - For `chart` or `bullets` slides (Slides 1, 2, 3, 4, 5, 6, 9, 10, 11, 14, 15, 16, 20): if the slide needs an icon,
+     illustration, or backdrop, delegate to `media_producer` to render them into `assets/` and record them on the card,
+     then delegate to `chart_artist` to render `slide_XX.mp4` (15.0s, 1280x720). Otherwise delegate straight to
+     `chart_artist`. Say "render slide 11" plus anything the card cannot hold (the figures to plot, a stylistic note) —
+     the card already carries the narration, the cue times and the approved asset paths.
+   - For `image` slides (Slides 7, 8, 12, 13, 17, 18, 19): delegate to `media_producer` for slide N, and require the
+     image to show the card's `on_image_text` phrase in-scene, to apply Ken Burns motion into `slide_XX.mp4` (15.0s),
+     and to synthesize `slide_XX.wav`.
+   - Whoever synthesizes runs `text_to_speech` with the card's narration (28-32 words), then `get_speech_timing("slide_XX.wav")`
+     once: if `fits_window` is true the audio is final — rewrite shorter and re-synthesize only if it is false. Record
+     `audio_file` and the `cues` map with `update_slide_card` in the same call as the `audio_ready` status, so the agent
+     animating the slide reads cue times from the board instead of from a prompt. Never edit that WAV with FFmpeg
+     afterwards (`slide_03.wav` came out at 44.1kHz with a different script because of hand-made audio takes).
+     Call `mark_slide_done(slide_num, ...)` as soon as a slide passes visual QA.
+3. **Final Stitch:** Only after `mark_slide_done` reports `Remaining slides in order: []`, assemble `slide_01`..`slide_20`
+   into `lightning_talk.mp4`, then log it: `update_slide_card(0, event_type="stitch", message="lightning_talk.mp4 assembled")`.

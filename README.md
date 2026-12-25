@@ -1,7 +1,7 @@
 smol_agent — Research-to-Ignite Lightning Talk Pipeline
 
 A practical local/self-hosted multi-agent demo built with smolagents that turns structured research notes (research_notes.md) into a narrated, animated 20-slide × 15-second (5-minute) Ignite lightning talk (lightning_talk.mp4).
-This project demonstrates how to combine @tool primitives, SkillLibrary (SKILL.md), MCP servers (stdio), and externalized state (deck_manifest.json) without hitting stdio pipe corruption, VRAM leaks, or context explosion.
+This project demonstrates how to combine @tool primitives, SkillLibrary (SKILL.md), MCP servers (stdio), and shared state in a SQLite kanban board (run/kanban.db) without hitting stdio pipe corruption, VRAM leaks, or context explosion.
 
 Key Engineering Patterns Demonstrated
 
@@ -12,8 +12,10 @@ Key Engineering Patterns Demonstrated
 2. Skills (SKILL.md) vs. Deterministic @tool Boundaries
 	• CodeAgent + SKILL.md (skills/infographic-video-builder/): Used where creative code generation shines—rendering custom, animated Matplotlib data charts (1280x720, 16 fps) from verified figures.
 	• Deterministic @tool Wrappers: Used for repeatable media plumbing (text_to_speech, ken_burns_slide, assemble_lightning_talk) to avoid multi-step token explosion on boilerplate FFmpeg/audio commands.
-3. Externalized Progress State (deck_manifest.json)
-	• save_deck_plan and mark_slide_done checkpoint each slide's .mp4 and .wav on disk, keeping context small across 20 sequential slides and allowing interrupted runs to resume cleanly.
+3. Shared Progress State (run/kanban.db)
+	• All three agents read and write one WAL-mode SQLite board instead of a flat JSON file only the manager could touch. A slide moves through real stages (todo → assets_ready → audio_ready → rendered → qa_review → done, or rejected with feedback), so progress is visible while a sub-agent is still working, not only when it hands control back.
+	• get_slide_card gives each agent the exact narration, on-image wording, Whisper cue times and approved asset paths, so those values are read from the board rather than copied between prompts — which is how they used to get misquoted. The card also reports which files are really on disk, so a resumed run never re-renders finished audio or art.
+	• An append-only events table feeds the dashboard and post-mortems. Agents write to it and never read it, so verbose history stays out of every context window. Poll it from outside with php dashboard/kanban_poll.php --watch=2 (read-only connection: it cannot block the run or see a torn write).
 
 Setup & Usage
 
@@ -42,4 +44,14 @@ Use code with caution.
 
 Output
 
-Everything the pipeline generates goes into a single directory — run/ by default, or whatever SMOL_ARTIFACT_DIR points at: the 20 slide MP4s and WAVs, generated art under run/assets/, the mux scratch folder, run/deck_manifest.json, and the finished 5-minute run/lightning_talk.mp4. The process working directory stays at the project root — only output paths are redirected — so the root keeps only code, skills/ and research_notes.md, and starting a fresh production is just deleting run/.
+Everything the pipeline generates goes into a single directory — run/ by default, or whatever SMOL_ARTIFACT_DIR points at: the 20 slide MP4s and WAVs, generated art under run/assets/, the mux scratch folder, the run/kanban.db production board, and the finished 5-minute run/lightning_talk.mp4. The process working directory stays at the project root — only output paths are redirected — so the root keeps only code, dashboard/, skills/ and research_notes.md, and starting a fresh production is just deleting run/ (including kanban.db, which is what makes the next run start from scratch rather than resume).
+
+Watch a run from another terminal:
+
+bash
+php dashboard/kanban_poll.php                 # stage table + latest events
+php dashboard/kanban_poll.php --watch=2       # refresh until the deck is done
+php dashboard/kanban_poll.php --json          # for a web status page
+Use code with caution.
+
+The board is plain SQLite, so any tool works: sqlite3 run/kanban.db "SELECT slide_num, status FROM slides ORDER BY slide_num".

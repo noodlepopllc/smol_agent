@@ -8,9 +8,16 @@ ignite_build/
 talk_build/
 run/
 deck_manifest.json
+kanban.db
+kanban.db-wal
+kanban.db-shm
 *.log
 *.mp4
 *.wav
 *.jpg
 *.png
 
+
+# Local test scratch (check_kanban_tools.py builds a slice of orchestrator.py here)
+tests/run/
+tests/__pycache__/

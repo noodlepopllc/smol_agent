@@ -11,6 +11,11 @@ FFmpeg runs from the project root and every file argument is routed into the art
 never `../` and never an absolute path. In a Matplotlib script there is no rewriting, so save to the `run/`-prefixed
 path given in your prompt.
 
+Start every slide with `get_slide_card(slide_num)`: it carries the narration, the on-image wording, the cue times and
+the approved asset paths, and it tells you which of those files already exist so nothing is rendered twice. After each
+recipe succeeds, write the board with `update_slide_card` — `audio_ready` with `audio_file`+`cues_json`, `rendered`
+with `video_file`, `qa_review` with `qa_notes` — so the dashboard and a resumed run can see the slide move.
+
 1. **Timing (Measure, Never Guess):**
    - Call `get_speech_timing("AUD.wav")` right after `text_to_speech`. It returns `speech_end`, `words_per_second`, and
      `fits_window`. If `fits_window` is true the audio is final — take `speech_end` from it, do not re-synthesize.
@@ -22,7 +27,8 @@ path given in your prompt.
      hand `chart_artist` the `cues` map so each line appears when it is spoken: `cue_frame = int(round(cue_sec * 16))`.
      Cues are accurate to about ±0.1s (`small` and `large-v3` word starts agree to a median of 0.08s), which is
      1-2 frames at 16fps — never chase finer precision than that.
-   - The `words` array doubles as a transcript check: read it against the slide's narration in `deck_manifest.json`.
+   - The `words` array doubles as a transcript check: read it against the slide's narration from
+     `get_slide_card(slide_num)`.
      If the spoken words differ from the script, the take is wrong — fix the script or the take, do not ship it,
      because on-image text and captions are required to quote what is actually said.
 
