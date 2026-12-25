@@ -11,7 +11,7 @@
         "properties": {
           "prompt": {
             "type": "string",
-            "description": "Text prompt for generation. Quote any on-image wording. For alpha assets add 'isolated on a solid flat #FF00FF magenta background, uniform colour, no gradient' and state the subject's own colours so the backdrop hue does not tint it."
+            "description": "Text prompt for generation. Quote any on-image wording. Describe the subject's own colours. Do not write a backdrop when alpha=true: the tool adds the one field the matte needs, and writing your own fights it."
           },
           "references": {
             "type": "array",
@@ -37,7 +37,14 @@
             "type": "boolean",
             "nullable": true,
             "default": false,
-            "description": "Key the chroma backdrop to a real alpha channel (icons, cutouts, overlays). Name the subject's own colours so the backdrop hue does not bleed into it."
+            "description": "Cut the backdrop out into a real alpha channel. The tool promises the model the right kind of field for the subject and runs the matte that matches it: a white field segmented by the salience model for photographic subjects, a chroma field keyed by colour for subjects that are themselves white. For a flat two-colour icon use generate_icon instead."
+          },
+          "field": {
+            "type": "string",
+            "enum": ["auto", "white", "chroma"],
+            "nullable": true,
+            "default": "auto",
+            "description": "Which backdrop to promise when alpha=true. auto picks chroma only when the subject is described as white/clear/glass and white otherwise. white is best for photographic subjects: half the soft edge and a neutral fringe instead of a coloured one. chroma is for subjects that are themselves white, where a white field gives the model nothing to segment. Ignored when alpha is false."
           },
           "seed": {
             "type": "integer",
@@ -62,6 +69,70 @@
           "path": {
             "type": "string",
             "description": "Path to the generated PNG."
+          },
+          "report": {
+            "type": "string",
+            "description": "What the matte measured: mode, field colour and its spread, distinct colour count, share kept, soft-edge width, and a WARNING when the render did not obey the prompt. Read it; a warning means re-roll, not composite."
+          }
+        }
+      }
+    },
+    "generate_icon": {
+      "description": "Generate a hard-edged, exactly-two-colour icon or glyph on a real alpha channel. Use for chart icons and cut-outs; use generate_media for anything painted, shaded or photographed. The prompt demands two flat colours on a magenta field and the matte is a hard key of that measured colour -- no salience model, which would delete 59.7% of a thin-outline icon. One render at a time: make this the only tool call in its step.",
+      "params": {
+        "type": "object",
+        "properties": {
+          "subject": {
+            "type": "string",
+            "description": "What the icon depicts, in a few words, e.g. 'a stack of three books'. Say nothing about the backdrop: the two-colour field is added for you."
+          },
+          "colours": {
+            "type": "string",
+            "nullable": true,
+            "default": "white #FFFFFF fills with dark navy #16213E outlines",
+            "description": "The subject's own colours. Keep them far from magenta so the field cannot be confused with the art."
+          },
+          "references": {
+            "type": "array",
+            "items": { "type": "string" },
+            "maxItems": 4,
+            "nullable": true,
+            "default": [],
+            "description": "Earlier icon(s) to inherit the style of, so a set matches. Omit, or pass [], for a fresh look. Never pass a string."
+          },
+          "size": {
+            "type": "integer",
+            "nullable": true,
+            "default": 0,
+            "description": "Square edge in pixels, rounded up to a multiple of 32. 0 keeps 640, which is plenty for an icon."
+          },
+          "seed": {
+            "type": "integer",
+            "nullable": true,
+            "default": -1,
+            "description": "Fix the seed to re-render a variant of an approved icon. -1 keeps the worker default."
+          },
+          "output": {
+            "type": "string",
+            "description": "Output filename without extension, written as <output>.png."
+          }
+        },
+        "required": ["subject", "output"]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "description": "Always \"image\"."
+          },
+          "path": {
+            "type": "string",
+            "description": "Path to the generated PNG."
+          },
+          "report": {
+            "type": "string",
+            "description": "What the matte measured, and a WARNING when the render ignored the two-colour prompt (too many distinct colours), the field is not flat, or the subject merged into it. Re-roll on a warning."
           }
         }
       }

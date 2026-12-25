@@ -837,8 +837,9 @@ with ToolCollection.from_mcp(server, trust_remote_code=True, structured_output=F
         name="media_producer",
         description=(
             "Generates and edits PNGs via generate_media (SenseNova U1: stills with in-scene wording, "
-            "alpha icons/cutouts, 1280x720 chart backdrops, and reference-guided edits that reuse an "
-            "approved look), synthesizes narration via text_to_speech and times it with "
+            "alpha cutouts, 1280x720 chart backdrops, and reference-guided edits that reuse an "
+            "approved look) and generate_icon (hard-edged two-colour icons and glyphs on a real alpha "
+            "channel; report says whether the render obeyed the prompt), synthesizes narration via text_to_speech and times it with "
             "get_speech_timing (word-level cue times; never stretch or re-take audio), runs FFmpeg recipes "
             "(Ken Burns motion, muxing, stitching) from the 'ffmpeg-video-assembly' skill using "
             "run_ffmpeg, and visually QA's its output with inspect_image/inspect_video. Work from the "

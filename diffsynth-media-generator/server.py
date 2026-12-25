@@ -1,5 +1,7 @@
 import asyncio
+import json
 import os
+import re
 import sys
 import time
 from contextlib import asynccontextmanager
@@ -30,11 +32,31 @@ KILL_NOTE = "killed after"  # shared by the worker log and the error, so tests c
 _GPU = asyncio.Semaphore(1)
 _waiting = 0
 
+# Which backdrop the model is told to paint decides which matte can be trusted with the result.
+# A chroma field keys cleanly and never reaches into the subject, but it leaves a coloured fringe:
+# measured on a portrait, 15.0% of the kept edge pixels carry the magenta and the soft band is
+# 1.56% of the frame. A prompted-white field is flat to 0.2, halves the soft band to 0.80%, and
+# leaves a neutral edge -- but it must never be keyed by colour (that agreed with the salience
+# model on 54.6% of pixels, i.e. it holes every highlight), so white means "rembg decides".
+CHROMA_FIELD = ", isolated on a solid flat #FF00FF magenta background, uniform colour, no gradient"
+WHITE_FIELD = ", isolated on a plain solid #FFFFFF white background, uniform colour, no gradient"
+ICON_TEMPLATE = (", flat vector icon, exactly two colours: {colours}, no gradients, no shadows, no "
+                 "highlights, no text, isolated on a solid flat #FF00FF magenta background, uniform "
+                 "colour, no gradient")
+ICON_COLOURS = "white #FFFFFF fills with dark navy #16213E outlines"
+# Anything the model is otherwise likely to paint instead of a field: a "transparent background"
+# request comes back as flat white (spread 0.2), and a checkerboard never appears at all.
+FIELD_RE = re.compile(r",?\s*(?:isolated on|on) (?:a )?(?:solid|plain|transparent|white|transparent-preview)"
+                      r"[^,.;]*?(?:background|field)[^,.;]*", re.I)
+WHITEISH_RE = re.compile(r"\b(white|ivory|cream|pale|silver|transparent|clear|glass|snow|cloud|smoke)\b", re.I)
+
 mcp = FastMCP("diffsynth-media")
+
 
 class MediaResult(BaseModel):
     type: str
     path: str
+    report: str = ""  # what the matte measured, plus warnings: see _review
 
 def _resolve_in_project(rel_or_abs_path: str, label: str) -> Path:
     """Find an input image: the artifact directory first, then anywhere in the repo."""
@@ -48,6 +70,65 @@ def _resolve_in_project(rel_or_abs_path: str, label: str) -> Path:
     if not path.is_absolute() and (ARTIFACT_ROOT / path).resolve().is_relative_to(REPO_ROOT):
         raise FileNotFoundError(f"{label} not found: {(ARTIFACT_ROOT / path).resolve()}")
     raise ValueError(f"{label} not found inside the project: {rel_or_abs_path}")
+
+
+def _output_base(output: str) -> str:
+    p = Path(str(Path(output).with_suffix("")))
+    if not p.is_absolute() and p.parts[:1] == (ARTIFACT_ROOT.name,):
+        p = Path(*p.parts[1:])  # already artifact-relative; don't double the prefix
+    out_base = str((p if p.is_absolute() else ARTIFACT_ROOT / p).resolve())
+    Path(out_base).parent.mkdir(parents=True, exist_ok=True)
+    return out_base
+
+
+def _backdrop_clause(prompt: str, field: str) -> tuple[str, str]:
+    """State the backdrop exactly once, and report which one was chosen.
+
+    An agent that already wrote a field gets its wording replaced rather than appended to: two
+    promises is one too many, and which field was promised decides which matte runs.
+    """
+    body = FIELD_RE.sub("", prompt)
+    if field == "auto":
+        field = "chroma" if WHITEISH_RE.search(prompt) else "white"
+    return body.rstrip(" ,.;") + (CHROMA_FIELD if field == "chroma" else WHITE_FIELD), field
+
+
+def _read_facts(out_base: str) -> dict:
+    sidecar = Path(f"{out_base}.matte.json")
+    try:
+        return json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _review(facts: dict, mode: str) -> str:
+    """What the matte measured, in one line, with anything that should be re-rolled named."""
+    if not facts:
+        return ""
+
+    def pct(k):
+        return f"{float(facts.get(k, 0)) * 100:.1f}%"
+
+    line = [f"mode={facts.get('mode', mode)}", f"backdrop={facts.get('backdrop')}",
+            f"spread={facts.get('backdrop_spread')}", f"off_target={facts.get('backdrop_off_target')}",
+            f"colours={facts.get('colours')}", f"subject={pct('subject')}", f"soft_edge={pct('soft_edge')}"]
+    warn = []
+    if float(facts.get("backdrop_spread", 0)) > 12:
+        warn.append(f"the field is not flat (spread {facts['backdrop_spread']}), so the matte is guessing")
+    if mode == "flat" and float(facts.get("backdrop_off_target", 0)) > 60:
+        warn.append(f"the field came back tinted as {facts['backdrop']} instead of #FF00FF, so the model mixed the "
+                    "backdrop into the art: name the subject's own colours explicitly and re-roll")
+    if mode == "flat" and int(facts.get("colours", 0)) > 600:
+        warn.append(f"{facts['colours']} distinct colours found: the two-colour prompt was not obeyed "
+                    "-- re-roll it or use generate_media")
+    if float(facts.get("chroma_cast", 0)) > 0.02:
+        warn.append(f"{pct('chroma_cast')} of the kept pixels carry the field colour")
+    if float(facts.get("subject_near_backdrop", 0)) > 0.05:
+        warn.append(f"{pct('subject_near_backdrop')} of the subject is nearly the field colour and will "
+                    "key into holes -- switch the field")
+    if float(facts.get("subject", 1)) < 0.01:
+        warn.append("almost nothing was kept: the subject may have merged into the field")
+    return " | ".join(line) + (" | WARNING: " + "; ".join(warn) if warn else "")
 
 
 @asynccontextmanager
@@ -164,9 +245,9 @@ def _opt(description: str, default: Any) -> Any:
 async def generate_media(
     prompt: Annotated[str, Field(
         description="Image description. Name any on-image wording in quotes (SenseNova renders short "
-                    "headlines and labels well); keep the rest of the scene text-free. For an alpha asset "
-                    "add 'isolated on a solid flat #FF00FF magenta background, uniform colour, no gradient' "
-                    "and name the subject's own colours, or it gets painted magenta."
+                    "headlines and labels well); keep the rest of the scene text-free. Describe the "
+                    "subject's own colours. Do not write a backdrop for it when alpha=True -- the tool "
+                    "adds the one field the matte needs."
     )],
     output: Annotated[str, Field(
         description="Output path without extension, saved as <output>.png (e.g. 'assets/bg_dark')."
@@ -185,10 +266,16 @@ async def generate_media(
         "full-slide backdrop -- 720 becomes 736 anyway and assembly crops to 16:9 either way.", 0
     )] = 0,
     alpha: Annotated[bool, _opt(
-        "Cut the backdrop out into a real alpha channel (icons, cutouts, chart overlays). Combines an "
-        "edge-aware colour key with the rembg salience model, so thin line art and magenta-painted "
-        "artwork both survive. Needs the flat magenta backdrop in the prompt.", False
+        "Cut the backdrop out into a real alpha channel (icons, cutouts, chart overlays, transparent "
+        "stills). The tool paints the right kind of field for the subject and picks the matte that "
+        "goes with it -- white field + salience for photographic subjects, chroma for anything white.", False
     )] = False,
+    field: Annotated[str, _opt(
+        "Which backdrop to promise the model when alpha=True: 'auto' picks chroma for a subject "
+        "described as white/clear/glass and white for everything else; 'white' is best for photographic "
+        "subjects (half the soft edge, neutral fringe); 'chroma' is for subjects that are themselves "
+        "white. Ignored when alpha is false.", "auto"
+    )] = "auto",
     seed: Annotated[int, _opt(
         "Fix the seed to re-render a variant of an approved composition. -1 keeps the worker default.", -1
     )] = -1,
@@ -196,19 +283,21 @@ async def generate_media(
     """Generate or edit a PNG with the DiffSynth SenseNova U1 image pipeline.
 
     Text-to-image when 'references' is empty, image editing when it names existing
-    files. Output is always a PNG; set alpha=True (with a magenta backdrop in the
-    prompt) to get a transparent one.
+    files. Output is always a PNG; set alpha=True for a transparent one and the tool
+    chooses the backdrop field and the matte that matches it. For a hard-edged icon or
+    glyph with flat fills, use generate_icon instead -- it prompts and keys differently.
+
+    The `report` says what the matte measured (field, spread, colour count, kept share)
+    and warns when the render did not obey the prompt. Believe the report, not the prompt.
 
     One render at a time. There is a single GPU: calls issued beside another
     generate_media, or beside any other slow tool call, queue, and a call beyond the
     queue is rejected outright. Make this the only tool call in its step.
     """
-    clean_output = str(Path(output).with_suffix(""))
-    p = Path(clean_output)
-    if not p.is_absolute() and p.parts[:1] == (ARTIFACT_ROOT.name,):
-        p = Path(*p.parts[1:])  # already artifact-relative; don't double the prefix
-    out_base = str((p if p.is_absolute() else ARTIFACT_ROOT / p).resolve())
-    Path(out_base).parent.mkdir(parents=True, exist_ok=True)
+    out_base = _output_base(output)
+    mode = ""
+    if alpha:
+        prompt, mode = _backdrop_clause(prompt, field or "auto")
 
     extra_args: list[str] = []
     refs = references or []
@@ -223,10 +312,72 @@ async def generate_media(
     if seed is not None and seed >= 0:
         extra_args += ["-E", str(int(seed))]
     if alpha:
-        extra_args.append("-A")
+        extra_args += ["--alpha-mode", "white" if mode == "white" else "chroma"]
 
     await _run_worker_async(IMAGE_SCRIPT, prompt, out_base, ctx, extra_args)
-    return MediaResult(type="image", path=f"{out_base}.png")
+    facts = _read_facts(out_base)
+    return MediaResult(type="image", path=f"{out_base}.png", report=_review(facts, mode or "none"))
+
+
+@mcp.tool()
+async def generate_icon(
+    subject: Annotated[str, Field(
+        description="What the icon depicts, in a few words: 'a stack of three books', 'a push-down stack "
+                    "with a downward arrow'. Say nothing about the backdrop -- the two-colour field is "
+                    "added for you, and mentioning one fights the template."
+    )],
+    output: Annotated[str, Field(
+        description="Output path without extension, saved as <output>.png (e.g. 'assets/icon_stack')."
+    )],
+    ctx: Context,
+    colours: Annotated[str, _opt(
+        "The subject's own colours, e.g. 'white #FFFFFF fills with dark navy #16213E outlines'. Keep them "
+        "far from magenta so the field cannot be confused with the art.", ICON_COLOURS
+    )] = ICON_COLOURS,
+    references: Annotated[list[str], _opt(
+        "Earlier icon(s) to inherit the style of, so a set matches. Omit for a fresh look.", []
+    )] = [],
+    size: Annotated[int, _opt(
+        "Square edge in pixels, rounded up to a multiple of 32. 0 keeps 640.", 0
+    )] = 0,
+    seed: Annotated[int, _opt(
+        "Fix the seed to re-render a variant of an approved icon. -1 keeps the worker default.", -1
+    )] = -1,
+) -> MediaResult:
+    """Generate a hard-edged, exactly-two-colour icon or glyph on a real alpha channel.
+
+    Use this for chart icons, glyphs and cut-outs; use generate_media for anything
+    painted, shaded or photographed. Two things differ, and both matter:
+
+    * the prompt demands exactly two colours on a flat magenta field. Measured, that field
+      comes back flat to 2.2 (median) / 3.7 (p95), so keying it is not a judgement call, and
+      the subject stops arriving tinted with the field colour;
+    * the matte is a hard key of that measured colour, with no salience model. rembg deletes
+      59.7% of a two-colour icon -- all of it thin outline -- because a salience model reads
+      sparse strokes as background.
+
+    `report` states the field's measured spread and how many distinct colours came back. If
+    it warns that the prompt was not obeyed, re-roll it; do not key a render that lied.
+
+    One render per step, on its own: the GPU is serial and a call past the queue is refused.
+    """
+    prompt = subject.rstrip(" ,.;") + ICON_TEMPLATE.format(colours=colours)
+    out_base = _output_base(output)
+
+    extra_args: list[str] = ["--alpha-mode", "flat"]
+    refs = references or []
+    if len(refs) > MAX_REFERENCES:
+        raise ValueError(f"at most {MAX_REFERENCES} reference images are supported, got {len(refs)}")
+    for ref in refs:
+        extra_args += ["-I", str(_resolve_in_project(ref, "reference image"))]
+    edge = int(size) if size and int(size) > 0 else 640
+    extra_args += ["-W", str(edge), "-H", str(edge)]
+    if seed is not None and seed >= 0:
+        extra_args += ["-E", str(int(seed))]
+
+    await _run_worker_async(IMAGE_SCRIPT, prompt, out_base, ctx, extra_args)
+    facts = _read_facts(out_base)
+    return MediaResult(type="image", path=f"{out_base}.png", report=_review(facts, "flat"))
 
 if __name__ == "__main__":
     mcp.run()

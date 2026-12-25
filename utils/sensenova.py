@@ -131,6 +131,90 @@ def _backdrop_key(rgb, border=2):
     return np.median(ring, axis=0)
 
 
+def _facts(rgb, alpha, key):
+    """What the matte actually found, so a bad render is visible instead of quietly shipped."""
+    import numpy as np
+
+    d = np.sqrt(((rgb - key) ** 2).sum(-1))
+    ring = np.concatenate([rgb[:2].reshape(-1, 3), rgb[-2:].reshape(-1, 3),
+                           rgb[:, :2].reshape(-1, 3), rgb[:, -2:].reshape(-1, 3)])
+    spread = np.sqrt(((ring - key) ** 2).sum(-1))
+    subject = alpha >= 0.5
+    near_bg = float((d[subject] < 60.0).mean()) if subject.any() else 0.0
+    chroma_cast = float((((rgb[..., 0] - rgb[..., 1]) > 60) & ((rgb[..., 2] - rgb[..., 1]) > 60))[subject].mean()
+                        if subject.any() else 0.0)
+    return {
+        "backdrop": [round(float(c), 1) for c in key],
+        "backdrop_spread": round(float(np.median(spread)), 1),
+        "backdrop_spread_p95": round(float(np.percentile(spread, 95)), 1),
+        "backdrop_off_target": round(float(np.linalg.norm(key - np.array([255.0, 0.0, 255.0]))), 1),
+        "colours": int(len(np.unique((rgb // 8).astype(np.uint8).reshape(-1, 3), axis=0))),
+        "subject": round(float(subject.mean()), 4),
+        "subject_near_backdrop": round(near_bg, 4),
+        "chroma_cast": round(chroma_cast, 4),
+        "soft_edge": round(float(((alpha > 0.02) & (alpha < 0.98)).mean()), 4),
+    }
+
+
+def describe(raw, out):
+    """Measure a matte's result: facts the MCP tool reports so a bad render is visible."""
+    import numpy as np
+
+    rgb = np.asarray(raw.convert("RGB")).astype(np.float64)
+    alpha = np.asarray(out.convert("RGBA"))[..., 3] / 255.0
+    return _facts(rgb, alpha, _backdrop_key(rgb))
+
+
+def flat_matte(image, tol=40.0):
+    """Hard-key a two-colour icon: the measured backdrop is backdrop, everything else is subject.
+
+    For art prompted as *exactly two colours* on a flat field. Measured on real renders such a
+    field is flat to within 2.2 (median) / 3.7 (p95) of its border colour, so a distance of `tol`
+    keeps an order of magnitude of margin, the outline stays hard, and no salience model is
+    wanted: rembg deletes 59.7% of a two-colour icon, all of it thin outline. A pixel within
+    `tol/2` is subject, beyond `1.5*tol` is backdrop, and only the one ring between gets partial
+    alpha, so an anti-aliased stroke is kept without ghosting the frame.
+
+    Returns (RGBA, facts); see _facts for what the tool reports back.
+    """
+    import numpy as np
+
+    if image.mode == "RGBA":
+        return image, _facts(np.asarray(image).astype(np.float64)[..., :3],
+                             np.asarray(image)[..., 3] / 255.0, np.zeros(3))
+    rgb = np.asarray(image.convert("RGB")).astype(np.float64)
+    key = _backdrop_key(rgb)
+    d = np.sqrt(((rgb - key) ** 2).sum(-1))
+    alpha = np.clip((d - tol * 0.5) / tol, 0.0, 1.0)
+    band = (alpha > 0.0) & (alpha < 1.0)
+    return _compose(rgb, alpha, key, band), _facts(rgb, alpha, key)
+
+
+def white_matte(image, fg_certain=0.45, bg_certain=0.35):
+    """Segment a photographic subject by salience, then defringe it off the white it was painted on.
+
+    Ask for a "transparent background" and this model paints flat white -- measured
+    [255,255,255] with a spread of 0.2 -- which is a better field for a photograph than a chroma
+    colour: segmented the same way, a white field left a soft band half as wide (0.80% of frame
+    against 1.56%) and a neutral edge (15.7% saturation) instead of the 15.0% magenta cast a
+    chroma field leaves. Do not key this field by *colour*: that agreed with the model on only
+    54.6% of pixels, i.e. it would hole every highlight in the subject. So the model decides and
+    the white is un-blended out of the edge.
+
+    Use matte() instead when the subject is itself white -- with nothing to contrast against the
+    model has to guess.
+    """
+    import numpy as np
+
+    if image.mode == "RGBA":
+        return image
+    rgb = np.asarray(image.convert("RGB")).astype(np.float64)
+    prob = _salience_mask(image, REMBG_MODEL)
+    alpha = np.clip((prob - bg_certain) / max(fg_certain - bg_certain, 1e-3), 0.0, 1.0)
+    band = (alpha > 0.0) & (alpha < 1.0)
+    return _compose(rgb, alpha, np.array([255.0, 255.0, 255.0]), band)
+
+
 def matte(image, model=REMBG_MODEL, lo=BACKDROP_SIM_SUBJECT, hi=BACKDROP_SIM_FLAT,
           border=2, fg_certain=0.50, bg_certain=0.30, protect=0.06):
     """Cut a generated asset out of its backdrop: a hue key plus rembg's salience.
@@ -198,9 +282,13 @@ def matte(image, model=REMBG_MODEL, lo=BACKDROP_SIM_SUBJECT, hi=BACKDROP_SIM_FLA
     alpha = np.where(foreground & (alpha < 1.0), 1.0, alpha)
     alpha = np.where((prob <= bg_certain) & ((ink & ~near_subject) | (~ink & connected)), 0.0, alpha)
     band = (alpha > 0.0) & (alpha < 1.0)
-    print(f"matte: hue key + rembg/{model} -> {(alpha > 0).mean() * 100:.1f}% of the frame is subject; "
-          f"salience made {(alpha > before).mean() * 100:.1f}% opaque that the key cut and "
-          f"{(alpha < before).mean() * 100:.1f}% transparent that it kept")
+    # Count visible decisions, not float movement: the key's ramp is nonzero over most of the
+    # frame, so "alpha increased" reads 16% while the matte changes on 0.3% of pixels.
+    on = ((before < 0.5) & (alpha >= 0.5)).mean()
+    off = ((before >= 0.5) & (alpha < 0.5)).mean()
+    print(f"matte: hue key + rembg/{model} -> {(alpha >= 0.5).mean() * 100:.1f}% of the frame is subject; "
+          f"salience made {on * 100:.2f}% of the frame opaque that the key cut and "
+          f"{off * 100:.2f}% transparent that it kept")
     return _compose(rgb, alpha, key, band)
 
 
@@ -225,7 +313,12 @@ def main():
     parser.add_argument('-W', '--width', type=int, default=WIDTH)
     parser.add_argument('-H', '--height', type=int, default=HEIGHT)
     parser.add_argument('-E', '--seed', type=int, default=SEED)
-    parser.add_argument('-A', '--alpha', action='store_true', help='Cut the subject out of its backdrop into a real alpha channel (rembg salience + colour key; ask the prompt for the subject isolated on a solid flat #FF00FF magenta background)')
+    parser.add_argument('-A', '--alpha', action='store_true', help='Cut the subject out of its backdrop into a real alpha channel (same as --alpha-mode chroma; ask the prompt for the subject isolated on a solid flat #FF00FF magenta background)')
+    parser.add_argument('--alpha-mode', choices=['chroma', 'flat', 'white'], default=None,
+                        help="chroma: hue key + rembg, for assets that may contain other colours. "
+                             "flat: hard key of the measured backdrop, for art prompted as exactly two "
+                             "colours on a flat field (icons, glyphs). white: rembg only, for a "
+                             "photographic subject on a prompted-white field.")
     args = parser.parse_args()
     prompt=args.prompt
     output=args.output
@@ -272,8 +365,20 @@ def main():
         image = pipe(prompt=prompt, edit_image=edit_images, seed=args.seed, height=args.height, width=args.width, num_inference_steps=steps, cfg_scale=1.0, shift=3.0)
     else:
         image = pipe(prompt=prompt, seed=args.seed, height=args.height, width=args.width, num_inference_steps=steps, cfg_scale=1.0, shift=3.0)
-    if args.alpha:
+    raw = image
+    mode = args.alpha_mode or ("chroma" if args.alpha else None)
+    facts = {}
+    if mode == "flat":
+        image, facts = flat_matte(image)
+    elif mode == "white":
+        image = white_matte(image)
+    elif mode == "chroma":
         image = matte(image)
+    if mode:
+        import json
+
+        facts = facts or describe(raw, image)
+        Path(f"{output}.matte.json").write_text(json.dumps({"mode": mode, **facts}), encoding="utf-8")
     image.save(f"{output}.png")
     print(f"saved {output}.png mode={image.mode}")
 

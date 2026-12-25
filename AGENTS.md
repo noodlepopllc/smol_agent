@@ -33,11 +33,25 @@
   A `X | None` argument serializes to `anyOf` with no top-level `type`, smolagents' MCP bridge then relabels it
   `string`, and *every* call fails with `has type 'integer' but should be 'string'`. When calling any MCP tool,
   omit optional parameters; never send `""` as a placeholder for one.
-- **One `generate_media` Call At A Time:** make it the only tool call in its step — never two renders together, and
-  never alongside `text_to_speech` or anything else slow. The MCP server has no queue of its own and all renders share
-  one GPU: three renders issued together each stall and each blows the client's 300 s read timeout, which is how a
-  slide lost all three icons at once. The server now serializes them and rejects a call beyond a two-deep queue, so a
-  rejected call means simply: send it again on its own next step.
+- **One Render At A Time:** every `generate_media` or `generate_icon` call must be the only tool call in its step —
+  never two renders together, and never alongside `text_to_speech` or anything else slow. The MCP server has no queue
+  of its own and all renders share one GPU: three renders issued together each stall and each blows the client's read
+  deadline, which is how a slide lost all three icons at once. The server now serializes them and refuses a call
+  beyond a one-deep queue, so a refusal means: send it again on its own next step.
+- **Two Generators, Two Kinds Of Transparency:** use `generate_icon` for icons, glyphs and cut-outs, and
+  `generate_media` for anything painted, shaded or photographed. They prompt and cut differently, and the difference
+  is measured, not stylistic:
+  - `generate_icon(subject, output)` appends *"exactly two colours … on a flat #FF00FF magenta field"* to your subject
+    and keys the result with a hard key of the measured field colour — no salience model. Such a field comes back flat
+    to 2.2 median / 3.7 p95, so keying it is not a judgement call; and the model must stay out, because rembg deletes
+    59.7% of a two-colour icon, all of it thin outline. Say nothing about the backdrop: the template adds it.
+  - `generate_media(alpha=True)` chooses the field itself — white for a photographic subject, chroma when the subject
+    is itself white — and adds the wording, so **do not write a backdrop into the prompt**. A white field beats a
+    chroma one for photographs: half the soft edge (0.80% of frame against 1.56%) and a neutral fringe instead of a
+    15.0% magenta cast. A white *subject* needs chroma, because a white field gives the model nothing to segment.
+  - **Read `report`, not your prompt.** It states the field colour, its spread, how many distinct colours came back,
+    the share kept and the edge width, and warns when the render ignored the two-colour prompt or the subject merged
+    into the field. A `WARNING` means re-roll the asset — do not composite it and hope.
 
 # Lightning Talk Rules (20 x 15s Ignite Format)
 
@@ -65,15 +79,16 @@
 - **Art Assets For Charts (icons, images, backdrops):** Have `media_producer` build them under `assets/` FIRST and
   record them with `update_slide_card(n, '{"status":"assets_ready","assets_json":[...]}')`; `chart_artist` reads those
   exact paths from the card, so nothing has to be retyped into a prompt.
-  - Icons and cutouts: `alpha: true` plus `"isolated on a solid flat #FF00FF magenta background, uniform colour, no gradient"`.
-    The worker then cuts the outline in two passes: an edge-stopped colour key of the backdrop that touches the frame
-    border, and the `rembg` salience model (`isnet-general-use`) correcting the key wherever the model disagrees.
-    Against drawn ground truth the pair scores 0.95-0.99 IoU on flat icons, soft shadows and AI renders.
-  - **Why not either pass alone.** rembg on its own deletes sparse artwork — it kept 0.1% of a thin-line icon, because a
-    salience model sees strokes as background. A colour key on its own floods through any faint seam into artwork
-    painted in the key colour, and leaves a one-pixel halo. Together: the key supplies the precise outline (the model's
-    matte is too loose to cut a crisp edge), the model catches the backdrop the key cannot see — a prop sitting inside
-    its own protected ring — and the key's certainty stops the model from deleting thin strokes.
+  - Icons and cutouts: `generate_icon("a stack of three books", "assets/icon_books")`. It prompts for exactly two flat
+    colours on a magenta field and hard-keys that field, which is what an icon needs; `generate_media` would have the
+    salience model eat the thin strokes. Pass an earlier icon in `references` to keep a set's style together.
+  - Transparent stills and illustrations: `generate_media(..., alpha=True)` — no backdrop wording in the prompt, the
+    tool picks white or chroma and says which in `report`.
+  - **Why the hybrid still exists.** For a subject that may legitimately contain other colours — a scene with props,
+    artwork painted in the field colour — neither signal alone works: rembg kept 0.1% of a thin-line icon, and a colour
+    key floods through a faint seam and leaves a prop behind. `matte()` runs the edge-stopped key first and lets the
+    model correct it only where the two disagree, scoring 0.95-0.99 IoU against ground truth. That path is what
+    `alpha=True` with a chroma field runs.
   - **Name the subject's own colours.** Say "a white coffee cup icon with a dark outline", not just "a coffee cup icon":
     an unnamed subject inherits the backdrop's hue, which is how a green backdrop once turned a coffee cup green. Keep
     the subject lighter than the plate it lands on — a black icon on a navy chart is invisible.
