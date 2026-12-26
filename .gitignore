@@ -1,6 +1,9 @@
 .venv/
 __pycache__/
 *.pyc
+# Resolved per machine: the dependency set is platform-conditional (triton vs triton-windows),
+# so a committed lock would pin one OS's resolution and fail the other's uv sync.
+uv.lock
 models/
 loras/
 _mux_tmp/
