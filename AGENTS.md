@@ -41,17 +41,23 @@
 - **Two Generators, Two Kinds Of Transparency:** use `generate_icon` for icons, glyphs and cut-outs, and
   `generate_media` for anything painted, shaded or photographed. They prompt and cut differently, and the difference
   is measured, not stylistic:
-  - `generate_icon(subject, output)` appends *"exactly two colours … on a flat #FF00FF magenta field"* to your subject
-    and keys the result with a hard key of the measured field colour — no salience model. Such a field comes back flat
-    to 2.2 median / 3.7 p95, so keying it is not a judgement call; and the model must stay out, because rembg deletes
-    59.7% of a two-colour icon, all of it thin outline. Say nothing about the backdrop: the template adds it.
+  - `generate_icon(subject, output, colour="#FFFFFF")` appends *"the icon itself in solid black, on a plain pure white
+    background, no shading, no gradients, no shadows"* to your subject and cuts it as a **stencil**: it measures the
+    two levels, thresholds at their midpoint and throws the rendered colour away — alpha is 0 or 255 only, and the kept
+    pixels are repainted as `colour`. There is nothing left to trim wrong: a fresh render measured field 254 / ink 0,
+    alpha levels exactly `[0, 255]`, and a composite over navy contained exactly two colours. Describe the **shape**;
+    interior detail must read as black lines. Say nothing about the background: the template adds it.
+  - Why a stencil and not a key: a diffusion icon is never two-colour. An icon from the last deck came back with
+    **2321 distinct colours and 19.1% of the kept pixels tinted** — the key was guessing through shading, which is the
+    "bad trim". Re-cutting those old magenta renders as a stencil keeps only 8.6–12.2% of the frame (their luminance
+    gap is 40-60, not 255-0, so thin strokes fall), so render icons fresh as black-on-white rather than re-cutting.
   - `generate_media(alpha=True)` chooses the field itself — white for a photographic subject, chroma when the subject
     is itself white — and adds the wording, so **do not write a backdrop into the prompt**. A white field beats a
     chroma one for photographs: half the soft edge (0.80% of frame against 1.56%) and a neutral fringe instead of a
     15.0% magenta cast. A white *subject* needs chroma, because a white field gives the model nothing to segment.
-  - **Read `report`, not your prompt.** It states the field colour, its spread, how many distinct colours came back,
-    the share kept and the edge width, and warns when the render ignored the two-colour prompt or the subject merged
-    into the field. A `WARNING` means re-roll the asset — do not composite it and hope.
+  - **Read `report`, not your prompt.** For a stencil it states the two levels and the threshold, and warns when the
+    model shaded the icon (`bichrome` under 90%, `grey` over 6%), inverted it (`ink_lum` over 90), put it on a dark
+    field, or merged it into that field. A `WARNING` means re-roll the asset — do not composite it and hope.
 
 # Lightning Talk Rules (20 x 15s Ignite Format)
 
@@ -79,9 +85,11 @@
 - **Art Assets For Charts (icons, images, backdrops):** Have `media_producer` build them under `assets/` FIRST and
   record them with `update_slide_card(n, '{"status":"assets_ready","assets_json":[...]}')`; `chart_artist` reads those
   exact paths from the card, so nothing has to be retyped into a prompt.
-  - Icons and cutouts: `generate_icon("a stack of three books", "assets/icon_books")`. It prompts for exactly two flat
-    colours on a magenta field and hard-keys that field, which is what an icon needs; `generate_media` would have the
-    salience model eat the thin strokes. Pass an earlier icon in `references` to keep a set's style together.
+  - Icons and cutouts: `generate_icon("a stack of three books", "assets/icon_books")`, or
+    `generate_icon("a warning triangle", "assets/icon_warn", colour="#F5C542")` for an accent. It draws the icon in
+    solid black on white and thresholds it, so the alpha is hard and the colour is whatever you asked for. Describe the
+    shape; detail has to be black lines, not shading. Pass an earlier icon in `references` to keep a set's style
+    together — and if a chart needs a *look* rather than a glyph, use `generate_media(alpha=True)` instead.
   - Transparent stills and illustrations: `generate_media(..., alpha=True)` — no backdrop wording in the prompt, the
     tool picks white or chroma and says which in `report`.
   - **Why the hybrid still exists.** For a subject that may legitimately contain other colours — a scene with props,

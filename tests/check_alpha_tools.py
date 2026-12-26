@@ -52,7 +52,8 @@ sn._salience_mask = spy_model
 
 
 def check(label, cond, extra=""):
-    print(f"  {'ok  ' if cond else 'FAIL'} {label}{(' -> ' + str(extra)[:170]) if extra else ''}")
+    detail = str(extra)[:170] if extra is not None and str(extra) not in ("", "False") else ""
+    print(f"  {'ok  ' if cond else 'FAIL'} {label}{(' -> ' + detail) if detail else ''}")
     if not cond:
         FAILED.append(label)
 
@@ -107,6 +108,73 @@ check("a tinted field is still keyed (the key is measured, not assumed)",
       iou(np.array(out3b)[..., 3], truth_t) >= 0.99, f"iou={iou(np.array(out3b)[..., 3], truth_t):.4f}")
 check("and reported as off target", facts3b["backdrop_off_target"] > 60, facts3b["backdrop_off_target"])
 
+print("stencil_matte: force two levels, then throw the model's colour away")
+BLACK = np.array([12.0, 12.0, 12.0])
+
+
+def drawing(field=255.0, ink=12.0, dither=0.0, seed=1, stroke=3):
+    """A black-on-white drawing: a block, a ring, and a thin stroke."""
+    rng = np.random.default_rng(seed)
+    gray = np.zeros((320, 320)) + field
+    gray[90:230, 90:230] = ink
+    gray[90:230, 93:97] = field  # hollow it: interior must stay clear
+    gray[260:260 + stroke, 40:280] = ink
+    truth = (gray < (field + ink) / 2).astype(np.uint8)
+    painted = np.repeat(gray[..., None], 3, axis=2)
+    if dither:
+        painted = np.clip(painted + rng.normal(0, dither, painted.shape), 0, 255)
+    return Image.fromarray(painted.astype(np.uint8), "RGB"), truth
+
+
+img_d, truth_d = drawing()
+out_d, facts_d = sn.stencil_matte(img_d)
+arr_d = np.array(out_d)
+check("the stencil is exactly the drawing", float((arr_d[..., 3] == 255).astype(np.uint8) [truth_d == 1].mean()) > 0.995
+      and float((arr_d[..., 3][truth_d == 0] == 0).mean()) > 0.995,
+      f"ink={float((arr_d[..., 3][truth_d == 1] == 255).mean()):.4f} clear={float((arr_d[..., 3][truth_d == 0] == 0).mean()):.4f}")
+check("no half-tone survives anywhere", bool(((arr_d[..., 3] == 0) | (arr_d[..., 3] == 255)).all()),
+      str(np.unique(arr_d[..., 3])[:6]))
+check("the ink is repainted white, not kept black", bool((arr_d[..., :3][truth_d == 1] == 255).all()),
+      arr_d[..., :3][truth_d == 1][:2])
+out_d2, _ = sn.stencil_matte(img_d, "#F5C542")
+check("any colour can be painted into the shape",
+      bool((np.array(out_d2)[..., :3][truth_d == 1] == (245, 197, 66)).all()),
+      np.array(out_d2)[..., :3][truth_d == 1][:2])
+check("a hollow interior stays clear", int((np.array(out_d)[..., 3][160, 95] == 0)) == 1,
+      np.array(out_d)[..., 3][160, 95])
+check("the thin stroke survives", float((np.array(out_d)[..., 3][261, 40:280] == 255).mean()) > 0.98,
+      float((np.array(out_d)[..., 3][261, 40:280] == 255).mean()))
+check("facts carry the levels it found", facts_d["field_lum"] > 240 and facts_d["ink_lum"] < 40, facts_d)
+
+dithered, truth_dn = drawing(dither=8.0)
+out_dn, facts_dn = sn.stencil_matte(dithered)
+check("dither in the field cannot cut holes",
+      float((np.array(out_dn)[..., 3][truth_dn == 0] == 0).mean()) > 0.999,
+      f"speckle={float((np.array(out_dn)[..., 3][truth_dn == 0] > 0).mean()) * 100:.3f}%")
+check("dither is noise around the levels, not mistaken for shading",
+      facts_dn["bichrome"] > 0.99 and facts_dn["ambiguous"] < 0.02, facts_dn)
+
+ramp, _ = drawing()
+ramp_arr = np.array(ramp).astype(float)
+ramp_arr[30:170, 40:280] = np.linspace(20, 245, 240)[None, :, None]  # a shaded band, as a model paints one
+out_rg, facts_rg = sn.stencil_matte(Image.fromarray(ramp_arr.astype(np.uint8), "RGB"))
+check("a real mid-tone ramp is reported as not-two-levels",
+      facts_rg["bichrome"] < 0.9 and facts_rg["ambiguous"] > 0.06,
+      {k: facts_rg[k] for k in ("bichrome", "ambiguous")})
+
+thin, _ = drawing(stroke=1)
+out_tn, _ = sn.stencil_matte(thin)
+check("a 1px stroke survives the median filter",
+      float((np.array(out_tn)[..., 3][260, 40:280] == 255).mean()) > 0.95,
+      float((np.array(out_tn)[..., 3][260, 40:280] == 255).mean()))
+
+shaded, _ = drawing(field=255.0, ink=110.0)
+out_sh, facts_sh = sn.stencil_matte(shaded)
+check("a shaded drawing says so instead of chewing it", facts_sh["ink_lum"] > 60, facts_sh)
+dark_bg, _ = drawing(field=40.0, ink=250.0)
+out_bg, facts_bg = sn.stencil_matte(dark_bg)
+check("a dark background is reported, not inverted into the icon", facts_bg["field_lum"] < 180, facts_bg)
+
 print("white_matte: the model decides, and the white leaves the edge")
 yy, xx = np.mgrid[0:320, 0:320]
 disc = ((yy - 160) ** 2 + (xx - 160) ** 2) < 90 ** 2
@@ -157,35 +225,50 @@ def flag(args, name):
 
 
 def facts(**kw):
-    base = {"mode": "flat", "backdrop": [255.0, 0.0, 255.0], "backdrop_spread": 2.2,
-            "backdrop_spread_p95": 3.7, "backdrop_off_target": 1.0, "colours": 40, "subject": 0.24,
-            "subject_near_backdrop": 0.0, "chroma_cast": 0.0, "soft_edge": 0.001}
+    """Both fact shapes: the worker writes whichever belongs to the mode that ran."""
+    base = {"backdrop": [255.0, 0.0, 255.0], "backdrop_spread": 2.2, "backdrop_spread_p95": 3.7,
+            "backdrop_off_target": 1.0, "colours": 40, "subject": 0.24, "subject_near_backdrop": 0.0,
+            "chroma_cast": 0.0, "soft_edge": 0.001,
+            "threshold": 133.5, "field_lum": 252.0, "ink_lum": 15.0, "bichrome": 0.985, "ambiguous": 0.004}
     return {**base, **kw}
 
 
 async def main():
-    print("generate_icon")
+    print("generate_icon: black on white, thresholded, repainted")
     recorded["facts"] = facts()
     r = await server.generate_icon(subject="a stack of three books", output="assets/icon_books", ctx=Ctx())
     p = recorded["prompt"]
-    check("the two-colour template follows the subject",
-          p.startswith("a stack of three books,") and "exactly two colours" in p, p[:110])
-    check("the icon prompt promises a flat magenta field", "#FF00FF magenta background" in p, p[-110:])
-    check("the worker is told to key it flat", flag(recorded["args"], "--alpha-mode") == "flat", recorded["args"])
+    check("the black-on-white template follows the subject",
+          p.startswith("a stack of three books,") and "solid black" in p and "#FFFFFF white background" in p,
+          p[:120])
+    check("the icon prompt names no chroma field to key", "magenta" not in p, p[-110:])
+    check("it warns the model off shading", "no grey tones" in p and "no gradients" in p, p[-110:])
+    check("the worker is told to stencil it", flag(recorded["args"], "--alpha-mode") == "stencil", recorded["args"])
+    check("and to paint the ink white", flag(recorded["args"], "--icon-colour") == "#FFFFFF", recorded["args"])
     check("the canvas is square", flag(recorded["args"], "-W") == flag(recorded["args"], "-H"), recorded["args"])
-    check("the report carries the measured field", "spread=2.2" in r.report and "colours=40" in r.report, r.report)
+    check("the report carries the measured levels",
+          "threshold=133.5" in r.report and "bichrome=98.5%" in r.report, r.report)
     check("a clean icon raises no warning", "WARNING" not in r.report, r.report)
 
-    await server.generate_icon(subject="a coffee cup", output="assets/icon_cup", ctx=Ctx(), size=1024)
+    await server.generate_icon(subject="a coffee cup", output="assets/icon_cup", ctx=Ctx(), size=1024,
+                               colour="#F5C542")
     check("size sets a bigger square canvas",
           flag(recorded["args"], "-W") == "1024" and flag(recorded["args"], "-H") == "1024", recorded["args"])
-    check("the subject's own colours are named in the prompt", "white #FFFFFF" in recorded["prompt"],
-          recorded["prompt"][:130])
+    check("the requested colour goes to the worker, not into the prompt",
+          flag(recorded["args"], "--icon-colour") == "#F5C542" and "F5C542" not in recorded["prompt"],
+          recorded["args"])
 
-    recorded["facts"] = facts(colours=890)
-    r3 = await server.generate_icon(subject="a messy thing", output="assets/icon_messy", ctx=Ctx())
-    check("a render that ignored the two-colour prompt is flagged", "WARNING" in r3.report and "890" in r3.report,
-          r3.report)
+    recorded["facts"] = facts(ambiguous=0.14)
+    r3 = await server.generate_icon(subject="a shaded thing", output="assets/icon_shaded", ctx=Ctx())
+    check("a shaded render is flagged instead of chewed into the icon",
+          "WARNING" in r3.report and "14.0%" in r3.report, r3.report)
+    recorded["facts"] = facts(field_lum=92.0)
+    r4 = await server.generate_icon(subject="a dark-background thing", output="assets/icon_darkbg", ctx=Ctx())
+    check("a dark background is flagged", "WARNING" in r4.report and "92" in r4.report, r4.report)
+    recorded["facts"] = facts(bichrome=0.44)
+    r5 = await server.generate_icon(subject="a gradient thing", output="assets/icon_grad", ctx=Ctx())
+    check("a shaded render is flagged by its levels too",
+          "WARNING" in r5.report and "44.0%" in r5.report, r5.report)
     recorded["facts"] = facts()
 
     print("generate_media: exactly one field, chosen for the subject")

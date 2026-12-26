@@ -78,19 +78,19 @@
       }
     },
     "generate_icon": {
-      "description": "Generate a hard-edged, exactly-two-colour icon or glyph on a real alpha channel. Use for chart icons and cut-outs; use generate_media for anything painted, shaded or photographed. The prompt demands two flat colours on a magenta field and the matte is a hard key of that measured colour -- no salience model, which would delete 59.7% of a thin-outline icon. One render at a time: make this the only tool call in its step.",
+      "description": "Generate an icon or glyph as a clean 1-bit stencil on a real alpha channel. Use for chart icons; use generate_media for anything painted, shaded or photographed. The icon is drawn in solid black on white and thresholded, so the shape survives and the rendered colour is discarded and repainted as 'colour' -- nothing can fringe because no rendered colour reaches the output. Describe the SHAPE only: interior detail must read as black lines. One render at a time: make this the only tool call in its step.",
       "params": {
         "type": "object",
         "properties": {
           "subject": {
             "type": "string",
-            "description": "What the icon depicts, in a few words, e.g. 'a stack of three books'. Say nothing about the backdrop: the two-colour field is added for you."
+            "description": "The shape the icon depicts, in a few words, e.g. 'a stack of three books'. Say nothing about the background: solid black on a white field is added for you, and any mention of shading fights it."
           },
-          "colours": {
+          "colour": {
             "type": "string",
             "nullable": true,
-            "default": "white #FFFFFF fills with dark navy #16213E outlines",
-            "description": "The subject's own colours. Keep them far from magenta so the field cannot be confused with the art."
+            "default": "#FFFFFF",
+            "description": "Hex colour to repaint the icon as: '#FFFFFF' on a navy chart, or an accent such as '#F5C542'. The rendered black is thrown away; only its shape survives."
           },
           "references": {
             "type": "array",

@@ -40,10 +40,15 @@ _waiting = 0
 # model on 54.6% of pixels, i.e. it holes every highlight), so white means "rembg decides".
 CHROMA_FIELD = ", isolated on a solid flat #FF00FF magenta background, uniform colour, no gradient"
 WHITE_FIELD = ", isolated on a plain solid #FFFFFF white background, uniform colour, no gradient"
-ICON_TEMPLATE = (", flat vector icon, exactly two colours: {colours}, no gradients, no shadows, no "
-                 "highlights, no text, isolated on a solid flat #FF00FF magenta background, uniform "
-                 "colour, no gradient")
-ICON_COLOURS = "white #FFFFFF fills with dark navy #16213E outlines"
+# Icons are drawn in black on white and *thresholded*, not keyed. Keying a painted icon is what
+# produced the bad trims: a real render measured 2321 distinct colours with 19% of its kept pixels
+# wearing the field colour, so every edge was a guess. Black on white is the pair with the most
+# luminance room a DiT can manage, and a threshold has one answer, so the stencil discards the
+# model's RGB entirely and repaints the ink in the colour the slide needs.
+ICON_TEMPLATE = (", simple flat icon drawn in solid black on a plain solid #FFFFFF white background, "
+                 "thick clean outlines, high contrast, no grey tones, no shading, no gradients, "
+                 "no coloured fills, no drop shadow, no text")
+ICON_COLOUR = "#FFFFFF"
 # Anything the model is otherwise likely to paint instead of a field: a "transparent background"
 # request comes back as flat white (spread 0.2), and a checkerboard never appears at all.
 FIELD_RE = re.compile(r",?\s*(?:isolated on|on) (?:a )?(?:solid|plain|transparent|white|transparent-preview)"
@@ -109,10 +114,28 @@ def _review(facts: dict, mode: str) -> str:
     def pct(k):
         return f"{float(facts.get(k, 0)) * 100:.1f}%"
 
-    line = [f"mode={facts.get('mode', mode)}", f"backdrop={facts.get('backdrop')}",
-            f"spread={facts.get('backdrop_spread')}", f"off_target={facts.get('backdrop_off_target')}",
-            f"colours={facts.get('colours')}", f"subject={pct('subject')}", f"soft_edge={pct('soft_edge')}"]
+    line = [f"mode={facts.get('mode', mode)}"] + (
+        [f"threshold={facts.get('threshold')}", f"field_lum={facts.get('field_lum')}",
+         f"ink_lum={facts.get('ink_lum')}", f"bichrome={pct('bichrome')}", f"grey={pct('ambiguous')}"]
+        if facts.get("mode", mode) == "stencil" else
+        [f"backdrop={facts.get('backdrop')}", f"spread={facts.get('backdrop_spread')}",
+         f"off_target={facts.get('backdrop_off_target')}", f"colours={facts.get('colours')}"]) + [
+        f"subject={pct('subject')}", f"soft_edge={pct('soft_edge')}"]
     warn = []
+    if mode == "stencil":
+        if float(facts.get("bichrome", 1)) < 0.9:
+            warn.append(f"only {pct('bichrome')} of the frame sits on either level: the model shaded the icon "
+                        "instead of drawing it in flat black, and the stencil will eat the detail")
+        if float(facts.get("ambiguous", 0)) > 0.06:
+            warn.append(f"{pct('ambiguous')} of the drawing sits near the threshold: it came back shaded "
+                        "rather than black-on-white, so re-roll it -- the stencil will eat the detail")
+        if float(facts.get("subject", 0)) > 0.6:
+            warn.append(f"{pct('subject')} of the frame became ink: the model painted a dark background "
+                        "instead of a black drawing on white")
+        if float(facts.get("field_lum", 255)) < 180:
+            warn.append(f"the background measured {facts['field_lum']} luminance, not white: the field "
+                        "cannot be told from the ink, so re-roll")
+        return " | ".join(line) + (" | WARNING: " + "; ".join(warn) if warn else "")
     if float(facts.get("backdrop_spread", 0)) > 12:
         warn.append(f"the field is not flat (spread {facts['backdrop_spread']}), so the matte is guessing")
     if mode == "flat" and float(facts.get("backdrop_off_target", 0)) > 60:
@@ -330,10 +353,10 @@ async def generate_icon(
         description="Output path without extension, saved as <output>.png (e.g. 'assets/icon_stack')."
     )],
     ctx: Context,
-    colours: Annotated[str, _opt(
-        "The subject's own colours, e.g. 'white #FFFFFF fills with dark navy #16213E outlines'. Keep them "
-        "far from magenta so the field cannot be confused with the art.", ICON_COLOURS
-    )] = ICON_COLOURS,
+    colour: Annotated[str, _opt(
+        "Hex colour to repaint the icon as, e.g. '#FFFFFF' for a chart on navy or '#F5C542' for an "
+        "accent. The rendered black is discarded; only its shape survives.", ICON_COLOUR
+    )] = ICON_COLOUR,
     references: Annotated[list[str], _opt(
         "Earlier icon(s) to inherit the style of, so a set matches. Omit for a fresh look.", []
     )] = [],
@@ -344,27 +367,32 @@ async def generate_icon(
         "Fix the seed to re-render a variant of an approved icon. -1 keeps the worker default.", -1
     )] = -1,
 ) -> MediaResult:
-    """Generate a hard-edged, exactly-two-colour icon or glyph on a real alpha channel.
+    """Generate an icon or glyph as a clean 1-bit stencil on a real alpha channel.
 
-    Use this for chart icons, glyphs and cut-outs; use generate_media for anything
-    painted, shaded or photographed. Two things differ, and both matter:
+    Use this for chart icons and glyphs; use generate_media for anything painted,
+    shaded or photographed. The icon is drawn in solid black on white and then
+    *thresholded*, not keyed: the shape survives and the RGB is thrown away and
+    repainted as `colour`. That is deliberate. Keying a painted icon is what
+    produced the bad trims — a real render measured 2321 distinct colours with 19%
+    of its kept pixels wearing the field colour, so the edge was always a guess. A
+    threshold has one answer, and nothing can fringe because no model colour reaches
+    the output.
 
-    * the prompt demands exactly two colours on a flat magenta field. Measured, that field
-      comes back flat to 2.2 (median) / 3.7 (p95), so keying it is not a judgement call, and
-      the subject stops arriving tinted with the field colour;
-    * the matte is a hard key of that measured colour, with no salience model. rembg deletes
-      59.7% of a two-colour icon -- all of it thin outline -- because a salience model reads
-      sparse strokes as background.
+    So describe the SHAPE, and only the shape: "a stack of three books", "an arrow
+    entering a tray". Interior detail must read as black lines, since the drawing
+    becomes ink on a transparent field — a filled silhouette or a line drawing, never
+    a shaded picture.
 
-    `report` states the field's measured spread and how many distinct colours came back. If
-    it warns that the prompt was not obeyed, re-roll it; do not key a render that lied.
+    `report` gives the threshold the drawing's own two levels produced and how much
+    of it resisted being two levels. If it warns about grey, re-roll: a shaded render
+    cannot be stencilled faithfully.
 
     One render per step, on its own: the GPU is serial and a call past the queue is refused.
     """
-    prompt = subject.rstrip(" ,.;") + ICON_TEMPLATE.format(colours=colours)
+    prompt = subject.rstrip(" ,.;") + ICON_TEMPLATE
     out_base = _output_base(output)
 
-    extra_args: list[str] = ["--alpha-mode", "flat"]
+    extra_args: list[str] = ["--alpha-mode", "stencil", "--icon-colour", colour]
     refs = references or []
     if len(refs) > MAX_REFERENCES:
         raise ValueError(f"at most {MAX_REFERENCES} reference images are supported, got {len(refs)}")
@@ -377,7 +405,7 @@ async def generate_icon(
 
     await _run_worker_async(IMAGE_SCRIPT, prompt, out_base, ctx, extra_args)
     facts = _read_facts(out_base)
-    return MediaResult(type="image", path=f"{out_base}.png", report=_review(facts, "flat"))
+    return MediaResult(type="image", path=f"{out_base}.png", report=_review(facts, "stencil"))
 
 if __name__ == "__main__":
     mcp.run()

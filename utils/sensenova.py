@@ -1,3 +1,23 @@
+"""Image worker: render a PNG with SenseNova, then produce its alpha channel.
+
+SenseNova is a 3-channel pixel model and its edit path flattens RGBA onto white, so alpha is
+always *produced* here, never inherited. Four ways, chosen by what the asset is:
+
+  stencil_matte  icons, glyphs, cut-outs. The icon is rendered solid black on white and thresholded
+                 at the midpoint of the two measured levels; the rendered colour is discarded and
+                 the shape repainted. Chosen because a diffusion icon is never really two-colour --
+                 one measured 2321 distinct colours with 19.1% of kept pixels tinted -- so any
+                 per-pixel key is a guess through the shading, which is what a "bad trim" is.
+  white_matte    photographic or painted subjects (a white field is far easier to prompt cleanly
+                 than a saturated one, and it cannot cast a hue on the subject).
+  flat_matte     a chroma-keyed subject whose own colours might include white: hard key of the
+                 measured field, salience only where the two disagree.
+  matte          the hybrid, for a subject whose colours can't be constrained at all.
+
+Each writes a .matte.json sidecar of measurements -- see describe() -- because the point of a
+matte is that it can be checked, not that it looks plausible on a checkerboard.
+"""
+
 import os
 from pathlib import Path
 
@@ -190,6 +210,53 @@ def flat_matte(image, tol=40.0):
     return _compose(rgb, alpha, key, band), _facts(rgb, alpha, key)
 
 
+def stencil_matte(image, colour="#FFFFFF"):
+    """Reduce a black-on-white drawing to a 1-bit stencil: ink becomes `colour`, all else is clear.
+
+    Keying a painted icon is where the trims go wrong. A real render from a deck measured 2321
+    distinct colours with 19% of its kept pixels wearing the field colour, so any key is guessing
+    where the art ends. Thresholding *forces* two levels instead of hoping for them: the drawing's
+    own field and ink levels are measured, the midpoint decides the mask, and the RGB is then
+    thrown away and repainted -- so no shading, dither or field fringe can survive, because none of
+    the model's colour reaches the output at all.
+
+    A 3x3 median decides the mask so isolated dither speckle cannot cut a hole, and anything near
+    true ink is kept regardless so a 1px stroke is never eroded by that filter.
+
+    Returns (RGBA, facts).
+    """
+    import numpy as np
+    from PIL import Image
+    from scipy.ndimage import median_filter
+
+    rgb = np.asarray(image.convert("RGB")).astype(np.float64)
+    gray = np.asarray(image.convert("L")).astype(np.float64)
+    ring = np.concatenate([gray[:2].reshape(-1), gray[-2:].reshape(-1),
+                           gray[:, :2].reshape(-1), gray[:, -2:].reshape(-1)])
+    field = float(np.median(ring))
+    ink = float(np.median(gray[gray < np.percentile(gray, 20)])) if gray.min() < field - 40 else 0.0
+    gap = max(field - ink, 40.0)
+    threshold = ink + gap * 0.5
+    mask = (median_filter(gray, size=3, mode="nearest") < threshold) | (gray < ink + gap * 0.2)
+
+    r, g, b = (int(colour.lstrip("#")[i:i + 2], 16) for i in (0, 2, 4)) if colour.startswith("#") else (255, 255, 255)
+    out = np.zeros((*gray.shape, 4), np.uint8)
+    out[..., 0], out[..., 1], out[..., 2] = r, g, b
+    out[..., 3] = (mask * 255).astype(np.uint8)
+    facts = {
+        "mode": "stencil",
+        "threshold": round(threshold, 1),
+        "field_lum": round(field, 1),
+        "ink_lum": round(ink, 1),
+        "colours": int(len(np.unique((rgb // 8).astype(np.uint8).reshape(-1, 3), axis=0))),
+        "subject": round(float(mask.mean()), 4),
+        "ambiguous": round(float((np.abs(gray - threshold) < gap * 0.15).mean()), 4),
+        "bichrome": round(float((np.minimum(np.abs(gray - field), np.abs(gray - ink)) < gap * 0.15).mean()), 4),
+        "soft_edge": 0.0,
+    }
+    return Image.fromarray(out, "RGBA"), facts
+
+
 def white_matte(image, fg_certain=0.45, bg_certain=0.35):
     """Segment a photographic subject by salience, then defringe it off the white it was painted on.
 
@@ -314,11 +381,15 @@ def main():
     parser.add_argument('-H', '--height', type=int, default=HEIGHT)
     parser.add_argument('-E', '--seed', type=int, default=SEED)
     parser.add_argument('-A', '--alpha', action='store_true', help='Cut the subject out of its backdrop into a real alpha channel (same as --alpha-mode chroma; ask the prompt for the subject isolated on a solid flat #FF00FF magenta background)')
-    parser.add_argument('--alpha-mode', choices=['chroma', 'flat', 'white'], default=None,
+    parser.add_argument('--alpha-mode', choices=['chroma', 'flat', 'white', 'stencil'], default=None,
                         help="chroma: hue key + rembg, for assets that may contain other colours. "
                              "flat: hard key of the measured backdrop, for art prompted as exactly two "
-                             "colours on a flat field (icons, glyphs). white: rembg only, for a "
-                             "photographic subject on a prompted-white field.")
+                             "colours on a flat field. white: rembg only, for a photographic subject on "
+                             "a prompted-white field. stencil: threshold a black-on-white drawing to 1 "
+                             "bit and repaint the ink -- the trim for icons, because nothing in the "
+                             "paint survives to be trimmed wrong.")
+    parser.add_argument('--icon-colour', type=str, default='#FFFFFF',
+                        help='Colour the stencil ink is repainted as (stencil mode only).')
     args = parser.parse_args()
     prompt=args.prompt
     output=args.output
@@ -370,6 +441,8 @@ def main():
     facts = {}
     if mode == "flat":
         image, facts = flat_matte(image)
+    elif mode == "stencil":
+        image, facts = stencil_matte(image, args.icon_colour)
     elif mode == "white":
         image = white_matte(image)
     elif mode == "chroma":
