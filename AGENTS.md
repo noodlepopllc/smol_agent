@@ -23,7 +23,9 @@
     Copying narration or cue JSON into a prompt is how wording and timings get misquoted.
   - `list_board()` is the cheap overview (statuses, owner, which files exist — no narrations). `events` is the
     append-only log for the dashboard and for post-mortems; agents write to it and never read it back, so verbose
-    history never enters a context window. Watch it from outside with `php dashboard/kanban_poll.php --watch=2`.
+    history never enters a context window. Watch it from outside with `python dashboard/kanban_dump.py --watch=2`
+    in a terminal, or `python dashboard/kanban_dashboard.py` for the HTML board in a browser
+    (`docs/dashboard.md` documents both, and the HTTP API they share).
 - **Chart Sandbox Has No Filesystem:** the code `chart_artist` runs has no `open()`, no `os`, no `pathlib` — those raise
   `InterpreterError`, and no retry or workaround helps. Never tell it to check a file's size or existence in code; give
   it the facts with `get_media_info(path)` in the prompt, or ask it to `try/except` around `imread` for optional art.

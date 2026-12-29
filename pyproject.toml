@@ -17,7 +17,9 @@ dependencies = [
     "scipy",
     "soundfile",
     "faster-whisper>=1.2.1",
-    "rembg"
+    "rembg",
+    "bottle>=0.13.5",
+    "ruff>=0.17.8",
 ]
 
 [tool.uv.sources]

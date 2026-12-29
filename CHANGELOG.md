@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+### The dashboard is Python and HTML now
+
+- **PHP dropped for Bottle** (`dashboard/kanban_dashboard.py`). `python dashboard/kanban_dashboard.py`
+  serves a real page instead of a `<pre>` dump: per-slide cards with the rendered video, the narration
+  timed against the 15.0 s window, cue ticks, art thumbnails, a deck player, and the event feed. The
+  database is re-read read-only on every request, so the page is the board -- there is no second copy
+  of the state to drift, and wiping `run/` mid-run shows up as a "no board" page rather than a crash.
+- **A text view for terminals** (`dashboard/kanban_dump.py`). The same snapshot without a server:
+  stage funnel, per-slide rows saying exactly what is missing, `--watch`, `--json`, `--events`.
+- **Media is served, not copied.** `/media/...` hands `run/` to Bottle's `static_file`, which gives
+  byte-range requests for free -- 206 on seek, 403 above the artifact root, ETag on everything. Slides
+  play in the page; nothing has to be exported for the dashboard to show them.
+- **One read path for both tools** (`dashboard/kanban_read.py`), including durations measured from
+  the file itself (WAV header, MP4 `mvhd` box) rather than trusted from the card. Measured against
+  `ffprobe` on 15.00 s slides and a 300.02 s deck: identical. A card that claims a file the disk does
+  not have is shown as a lie, not as progress.
+- Removed `dashboard/kanban_poll.php`. `bottle>=0.13.5` is now a dependency.
+- **A busy port no longer stops a run** -- if `8080` is taken the app says so, binds a free one and
+  prints the URL that works; an explicit `--port` still fails loudly rather than moving quietly, and
+  `--port 0` always asks the OS.
+- **Documented in [`docs/dashboard.md`](docs/dashboard.md)**: the page, the HTTP API, every flag,
+  how each number on screen is measured, and what to do when the board says something alarming.
+- `tests/check_kanban_dashboard.py` no longer shells out to PHP; it starts the app, writes the board
+  from three threads while polling the page for 6 s, and checks HTML, JSON, byte ranges, path
+  traversal, a 404, an event cursor, and the board vanishing and reappearing.
+
 ## 1.0.0 - 2026-12-26
 
 First release. `research_notes.md` in, `lightning_talk.mp4` out: a 20-slide Ignite talk

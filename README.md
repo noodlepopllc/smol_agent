@@ -15,7 +15,7 @@ Key Engineering Patterns Demonstrated
 3. Shared Progress State (run/kanban.db)
 	• All three agents read and write one WAL-mode SQLite board instead of a flat JSON file only the manager could touch. A slide moves through real stages (todo → assets_ready → audio_ready → rendered → qa_review → done, or rejected with feedback), so progress is visible while a sub-agent is still working, not only when it hands control back.
 	• get_slide_card gives each agent the exact narration, on-image wording, Whisper cue times and approved asset paths, so those values are read from the board rather than copied between prompts — which is how they used to get misquoted. The card also reports which files are really on disk, so a resumed run never re-renders finished audio or art.
-	• An append-only events table feeds the dashboard and post-mortems. Agents write to it and never read it, so verbose history stays out of every context window. Poll it from outside with php dashboard/kanban_poll.php --watch=2 (read-only connection: it cannot block the run or see a torn write).
+	• An append-only events table feeds the dashboard and post-mortems. Agents write to it and never read it, so verbose history stays out of every context window. Poll it from outside with python dashboard/kanban_dump.py --watch=2 (read-only connection: it cannot block the run or see a torn write).
 
 Setup & Usage
 
@@ -49,14 +49,16 @@ Everything the pipeline generates goes into a single directory — run/ by defau
 Watch a run from another terminal:
 
 bash
-php dashboard/kanban_poll.php                 # stage table + latest events
-php dashboard/kanban_poll.php --watch=2       # refresh until the deck is done
-php dashboard/kanban_poll.php --json          # one snapshot as JSON
-php -S localhost:9000 dashboard/kanban_poll.php   # then browse to it: live page, no CLI needed
+python dashboard/kanban_dashboard.py          # web board on http://127.0.0.1:8080/
+python dashboard/kanban_dump.py               # stage table + latest events, in this terminal
+python dashboard/kanban_dump.py --watch=2     # refresh until the deck is done
+python dashboard/kanban_dump.py --json        # one snapshot as JSON
 Use code with caution.
 
-In the browser the same options are query parameters: `/?json=1`, `/?events=200`, and
-`/?db=smoking_vs_vaping/kanban.db` for a board in another artifact directory (`--db=PATH` in a
-terminal). Both forms open the database read-only, so watching a run cannot block or repair it.
+The machine-readable view is `GET /api/board`, and the page itself takes `?events=200` to read
+further back in the log, `?refresh=5` to retune its poll, and `?db=smoking_vs_vaping/kanban.db` to
+watch a board in another artifact directory (`--db=PATH` in a terminal). Both tools open the
+database read-only, so watching a run cannot block or repair it.
+[docs/dashboard.md](docs/dashboard.md) documents the page, the HTTP API and every flag.
 
 The board is plain SQLite, so any tool works: sqlite3 run/kanban.db "SELECT slide_num, status FROM slides ORDER BY slide_num".
